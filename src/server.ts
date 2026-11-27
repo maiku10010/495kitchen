@@ -15,7 +15,9 @@ const loyverse = createLoyverseClient({ token: process.env.LOYVERSE_ACCESS_TOKEN
 const pos = createPosIntegration(db, loyverse, process.env.LOYVERSE_INVENTORY_START_AT);
 
 app.disable("x-powered-by");
-app.use("/api", apiBoundary(origin));
+// Vercel's external rewrite sends the destination hostname as Host.
+const proxyTargetHost = process.env.VERCEL === "1" ? "495kitchenbackend.vercel.app" : undefined;
+app.use("/api", apiBoundary(origin, proxyTargetHost));
 
 app.get("/api/health", (_req, res) => {
   res.json({ status: "ok", service: "495 Kitchen API" });

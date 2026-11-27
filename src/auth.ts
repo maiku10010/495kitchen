@@ -17,7 +17,7 @@ export function configuredOrigin(value = "http://localhost:5173") {
   return url;
 }
 
-export function apiBoundary(origin: URL): RequestHandler {
+export function apiBoundary(origin: URL, proxyTargetHost?: string): RequestHandler {
   return (req, res, next) => {
     res.set({
       "Cache-Control": "no-store",
@@ -29,7 +29,7 @@ export function apiBoundary(origin: URL): RequestHandler {
     const source = req.get("Origin");
     const site = req.get("Sec-Fetch-Site");
     const read = req.method === "GET" || req.method === "HEAD";
-    if (host !== origin.host && host !== `127.0.0.1:${req.socket.localPort}`) {
+    if (!host || (host !== origin.host && host !== proxyTargetHost && host !== `127.0.0.1:${req.socket.localPort}`)) {
       res.status(403).json({ error: "Request host is not allowed." });
       return;
     }
