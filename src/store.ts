@@ -4,6 +4,7 @@ import type { SQLInputValue, SQLOutputValue } from "node:sqlite";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { Prisma, PrismaClient } from "./generated/prisma/client.js";
 import { openDatabase } from "./database.js";
+import { supabaseRootCa } from "./supabase-ca.js";
 
 export type { SQLInputValue };
 type Row = Record<string, SQLOutputValue>;
@@ -21,9 +22,19 @@ export async function openStore() {
       throw new Error("DATABASE_URL must be a valid Postgres connection string.");
     }
   }
-  connection?.searchParams.set("sslmode", "verify-full");
+  const useBundledCa = process.env.VERCEL === "1" &&
+    connection?.hostname.endsWith(".pooler.supabase.com") &&
+    connection.username.endsWith(".ygdyanogjkrnlheasvsd");
+  if (connection && useBundledCa) {
+    // pg reads sslrootcert as a filesystem path. A local path cannot travel with the URL.
+    connection.searchParams.delete("sslrootcert");
+    connection.searchParams.delete("sslmode");
+  } else {
+    connection?.searchParams.set("sslmode", "verify-full");
+  }
   const prisma = connection === undefined ? null : new PrismaClient({ adapter: new PrismaPg({
     connectionString: connection.href,
+    ...(useBundledCa ? { ssl: { ca: supabaseRootCa, rejectUnauthorized: true } } : {}),
     max: 5,
     connectionTimeoutMillis: 5000,
   }, { schema: "kitchen" }) });
