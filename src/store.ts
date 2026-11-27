@@ -37,7 +37,15 @@ export async function openStore() {
   if (prisma) {
     try {
       await prisma.$queryRaw`SELECT id FROM kitchen.branches LIMIT 1`;
-    } catch {
+    } catch (error) {
+      const failure = error as {
+        code?: unknown;
+        meta?: { code?: unknown; driverAdapterError?: { cause?: { kind?: unknown; originalCode?: unknown } } };
+      };
+      const cause = failure?.meta?.driverAdapterError?.cause;
+      const codes = [failure?.code, failure?.meta?.code, cause?.originalCode, cause?.kind]
+        .filter((code): code is string => typeof code === "string" && /^[A-Za-z0-9_]{1,64}$/.test(code));
+      console.error("Operations database startup check failed", { codes });
       await prisma.$disconnect();
       throw new Error("Could not connect to the operations schema through DATABASE_URL.");
     }
