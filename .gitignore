@@ -1,0 +1,8 @@
+node_modules/
+dist/
+src/generated/prisma/
+data/
+supabase/.temp/
+.env
+.env.*
+!.env.example

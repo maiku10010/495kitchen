@@ -1,0 +1,520 @@
+import { randomUUID } from "node:crypto";
+import { branchAccess, validBranchId, type Branch } from "./branches.js";
+import { createLoyverseClient, LoyverseError, salesPeriod } from "./loyverse.js";
+import { orderReport, reportExport, salesReportExport } from "./reports.js";
+import { PosError } from "./pos-catalog.js";
+import type { Store, SQLInputValue } from "./store.js";
+import { Router, type ErrorRequestHandler, type Request, type Response } from "express";
+
+class ApiError extends Error {
+  constructor(public status: number, message: string) {
+    super(message);
+  }
+}
+
+function text(value: unknown, label: string, max: number) {
+  if (typeof value !== "string" || !value.trim() || value.trim().length > max) {
+    throw new ApiError(400, `${label} must contain 1 to ${max} characters.`);
+  }
+  return value.trim();
+}
+
+function id(value: unknown) {
+  const number = typeof value === "string" && /^[1-9]\d*$/.test(value) ? Number(value) : value;
+  if (typeof number !== "number" || !Number.isSafeInteger(number) || number < 1) {
+    throw new ApiError(400, "A positive integer ID is required.");
+  }
+  return number;
+}
+
+function decimal(value: unknown, label: string, minimum = 0, maximum = 100000) {
+  if (typeof value !== "number" || value < minimum || value > maximum || !/^\d+(\.\d{1,2})?$/.test(String(value))) {
+    throw new ApiError(400, `${label} must be between ${minimum} and ${maximum} with up to two decimal places.`);
+  }
+  return Math.round(value * 100);
+}
+
+function requestBody(req: Request): Record<string, unknown> {
+  if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
+    throw new ApiError(400, "A JSON object is required.");
+  }
+  return req.body;
+}
+
+type Order = { id: number; item: number; quantity: number; received: number; status: string };
+type Shift = { staff: number; day: string; start: string; end: string };
+type BranchScope = { id: string; branches: Branch[]; accessibleBranches: Branch[]; isAdmin: boolean };
+
+function scope(res: Response): BranchScope {
+  return res.locals.branchScope;
+}
+
+function branchWhere(branch: string, column = "branch_id") {
+  return branch === "all"
+    ? { sql: `${column} IN (SELECT id FROM branches WHERE active = 1)`, values: [] }
+    : { sql: `${column} = ?`, values: [branch] };
+}
+
+function activityWhere(branch: string) {
+  return branch === "all" ? { sql: "1 = 1", values: [] } : branchWhere(branch, "activity.branch_id");
+}
+
+function requireAdmin(allowed: boolean) {
+  if (!allowed) throw new ApiError(403, "Administrator access is required.");
+}
+
+function activityDay(value: unknown, label: string) {
+  if (value === undefined) return null;
+  if (typeof value !== "string" || !/^[1-9]\d{3}-\d{2}-\d{2}$/.test(value)) throw new ApiError(400, `Invalid ${label} date.`);
+  const date = new Date(value + "T00:00:00Z");
+  if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== value) throw new ApiError(400, `Invalid ${label} date.`);
+  return date.getTime() - 8 * 60 * 60 * 1000;
+}
+
+export function operationsRouter(db: Store, loyverse = createLoyverseClient({
+  token: process.env.LOYVERSE_ACCESS_TOKEN, mapping: process.env.LOYVERSE_STORE_MAP,
+})) {
+  const router = Router();
+  const stores = Router();
+  const insertLog = db.prepare("INSERT INTO activity (id, title, detail, time, branch_id, actor) VALUES (?, ?, ?, ?, ?, ?)");
+  const storeFields = "id, name, active";
+
+  async function storeList() {
+    const rows = await db.prepare(`SELECT ${storeFields} FROM branches ORDER BY active DESC, LOWER(name), id`).all();
+    return rows.map(row => ({ id: row.id, name: row.name, active: row.active === 1 }));
+  }
+
+  stores.use(async (_req, res, next) => {
+    const access = await branchAccess(db, res.locals.session.username);
+    requireAdmin(access.canViewAll);
+    next();
+  });
+
+  stores.get("/", async (_req, res) => res.json(await storeList()));
+  stores.post("/", async (req, res) => {
+    const body = requestBody(req);
+    const branch = body.id;
+    if (!validBranchId(branch)) throw new ApiError(400, "Enter a store ID using lowercase letters, numbers, or hyphens.");
+    const name = text(body.name, "Store name", 80);
+    const result = await db.transaction(async () => {
+      const added = await db.prepare("INSERT INTO branches (id, name) VALUES (?, ?) ON CONFLICT(id) DO NOTHING").run(branch, name);
+      if (!added.changes) throw new ApiError(409, "That store ID is already in use.");
+      await insertLog.run(randomUUID(), "Store added", name, new Date().toISOString(), branch, res.locals.session.username);
+      return storeList();
+    });
+    res.status(201).json(result);
+  });
+  stores.patch("/:id", async (req, res) => {
+    const branch = req.params.id;
+    if (!validBranchId(branch)) throw new ApiError(400, "Invalid store ID.");
+    const body = requestBody(req);
+    if (body.active !== undefined && typeof body.active !== "boolean") throw new ApiError(400, "Choose an active or inactive status.");
+    const result = await db.transaction(async () => {
+      const current = await db.prepare(`SELECT ${storeFields} FROM branches WHERE id = ?`).get(branch);
+      if (!current) throw new ApiError(404, "Store not found.");
+      const name = body.name === undefined ? String(current.name) : text(body.name, "Store name", 80);
+      const active = body.active === undefined ? current.active === 1 : body.active;
+      if (name !== current.name || active !== (current.active === 1)) {
+        await db.prepare("UPDATE branches SET name = ?, active = ? WHERE id = ?").run(name, active ? 1 : 0, branch);
+        const title = active === (current.active === 1) ? "Store renamed" : active ? "Store activated" : "Store deactivated";
+        const detail = name === current.name ? name : `${current.name} → ${name}`;
+        await insertLog.run(randomUUID(), title, detail, new Date().toISOString(), branch, res.locals.session.username);
+      }
+      return storeList();
+    });
+    res.json(result);
+  });
+
+  router.use("/admin/stores", stores);
+  router.get("/branches", async (_req, res) => res.json(await branchAccess(db, res.locals.session.username)));
+  router.use(async (req, res, next) => {
+    const access = await branchAccess(db, res.locals.session.username);
+    const selection = req.query.branchId;
+    const writeRequest = req.method !== "GET" && req.method !== "HEAD";
+    if (selection !== undefined && selection !== "all" && !validBranchId(selection)) throw new ApiError(400, "Invalid branch ID.");
+    const branch = selection ?? (writeRequest && access.branches.length === 1 ? access.branches[0].id : access.defaultBranchId);
+    if (!branch || (branch === "all" && !access.canViewAll)) throw new ApiError(403, "This account cannot access that branch scope.");
+    const branches = branch === "all" ? access.branches : access.branches.filter(entry => entry.id === branch);
+    if (branch !== "all" && !branches.length) {
+      throw new ApiError(access.canViewAll ? 404 : 403, "This branch is unavailable to your account.");
+    }
+    if (writeRequest && branch === "all") throw new ApiError(400, "Select a specific branch to make changes.");
+    res.locals.branchScope = { id: branch, branches, accessibleBranches: access.branches, isAdmin: access.canViewAll } satisfies BranchScope;
+    next();
+  });
+
+  function list(branch: string, select: string, order: string) {
+    const where = branchWhere(branch);
+    return db.prepare(`${select} WHERE ${where.sql} ${order}`).all(...where.values);
+  }
+
+  const orderFields = `id, supplier, item, branch_id AS "branchId",
+    (SELECT name FROM items WHERE id = orders.item) AS "ingredientName",
+    (SELECT unit FROM items WHERE id = orders.item) AS unit,
+    (SELECT is_ingredient FROM items WHERE id = orders.item) AS "isIngredient",
+    CAST(quantity / 100.0 AS DOUBLE PRECISION) AS quantity, CAST(received / 100.0 AS DOUBLE PRECISION) AS received,
+    CAST(unit_cost / 100.0 AS DOUBLE PRECISION) AS "unitCost", CAST(ROUND(CAST(quantity AS BIGINT) * unit_cost / 10000.0, 2) AS DOUBLE PRECISION) AS total, status`;
+  const items = (branch: string) => list(branch, `
+    SELECT id, name, category, unit, branch_id AS "branchId",
+      CAST(minimum / 100.0 AS DOUBLE PRECISION) AS minimum, CAST(cost / 100.0 AS DOUBLE PRECISION) AS cost,
+      CAST(COALESCE((SELECT SUM(quantity) FROM movements WHERE item = items.id AND branch_id = items.branch_id), 0) / 1000000.0 AS DOUBLE PRECISION) AS "onHand"
+    FROM items`, "AND is_ingredient = 1 ORDER BY id");
+  const orders = (branch: string) => list(branch, `SELECT ${orderFields} FROM orders`, "ORDER BY id DESC");
+  const movements = (branch: string) => list(branch, `SELECT id, item, branch_id AS "branchId",
+    CAST(quantity / 1000000.0 AS DOUBLE PRECISION) AS quantity, reason, time,
+    pos_receipt AS "posReceipt", pos_line AS "posLine", pos_product AS "posProduct",
+    CASE WHEN pos_receipt IS NOT NULL THEN CASE WHEN quantity < 0 THEN 'POS Sale Deduction' ELSE 'POS Sale Reversal' END END AS "posType" FROM movements`,
+    "AND EXISTS (SELECT 1 FROM items WHERE id = movements.item AND is_ingredient = 1) ORDER BY time DESC, id DESC");
+  const shiftFields = `id, staff, day, start, "end", branch_id AS "branchId"`;
+  const shifts = (branch: string) => list(branch, `SELECT ${shiftFields} FROM shifts`, "ORDER BY day, start, staff, id");
+  const staff = (branch: string) => list(branch, `SELECT id, name, role, branch_id AS "branchId",
+    CAST(salary / 100.0 AS DOUBLE PRECISION) AS salary, branch_id AS team FROM staff`, "ORDER BY LOWER(name), id");
+  const logFields = `activity.id, title, detail, time, actor, activity.branch_id AS "branchId", b.name AS "branchName"`;
+  const addMovement = db.prepare("INSERT INTO movements (id, item, quantity, reason, time, purchase_order, branch_id) VALUES (?, ?, ?, ?, ?, ?, ?)");
+
+  async function required(branch: string, query: string, key: SQLInputValue, label: string, column?: string) {
+    const where = branchWhere(branch, column);
+    const row = await db.prepare(`${query} AND ${where.sql}`).get(key, ...where.values);
+    if (!row) throw new ApiError(404, `${label} not found.`);
+    return row;
+  }
+
+  function ingredient(branch: string, key: SQLInputValue) {
+    return required(branch, "SELECT id, name, unit FROM items WHERE id = ? AND is_ingredient = 1", key, "Ingredient");
+  }
+
+  async function workspace({ id: branch, isAdmin }: BranchScope) {
+    const where = activityWhere(branch);
+    return {
+      items: await items(branch), orders: await orders(branch), movements: await movements(branch),
+      shifts: await shifts(branch), staff: await staff(branch),
+      logs: isAdmin ? await db.prepare(`SELECT ${logFields} FROM activity JOIN branches b ON b.id = activity.branch_id
+        WHERE ${where.sql} ORDER BY time DESC, activity.id DESC LIMIT 4`).all(...where.values) : [],
+    };
+  }
+
+  async function write(res: Response, action: (branch: string) => Promise<[string, string]>, status = 200) {
+    const current = scope(res);
+    const branch = current.id;
+    const result = await db.transaction(async () => {
+      const [title, detail] = await action(branch);
+      await insertLog.run(randomUUID(), title, detail, new Date().toISOString(), branch, res.locals.session.username);
+      return { title, workspace: await workspace(current) };
+    });
+    res.status(status).json(result);
+  }
+
+  async function purchase(req: Request, branch: string) {
+    return await required(branch, "SELECT * FROM orders WHERE id = ?", id(req.params.id), "Purchase order") as Order;
+  }
+
+  async function pendingOrder(req: Request, branch: string) {
+    const order = await purchase(req, branch);
+    if (order.status !== "Pending approval") throw new ApiError(409, "Only orders pending approval can be changed.");
+    return order;
+  }
+
+  async function orderInput(req: Request, branch: string) {
+    const body = requestBody(req);
+    const supplier = text(body.supplier, "Supplier", 80);
+    const item = id(body.item);
+    await ingredient(branch, item);
+    const unitCost = body.unitCost == null ? null : decimal(body.unitCost, "Unit cost");
+    return { supplier, item, amount: decimal(body.quantity, "Quantity", 0.01), unitCost };
+  }
+
+  function itemInput(req: Request) {
+    const body = requestBody(req);
+    return {
+      name: text(body.name, "Ingredient name", 100),
+      category: text(body.category, "Category", 60),
+      unit: text(body.unit, "Unit", 24),
+      minimum: decimal(body.minimum, "Minimum stock"),
+      cost: body.cost == null ? null : decimal(body.cost, "Unit cost"),
+    };
+  }
+
+  async function itemHasHistory(item: SQLInputValue, branch: string) {
+    return db.prepare(`SELECT 1 FROM movements WHERE item = ? AND branch_id = ?
+      UNION ALL SELECT 1 FROM orders WHERE item = ? AND branch_id = ?
+      UNION ALL SELECT 1 FROM product_recipes WHERE ingredient_id = ? AND branch_id = ? LIMIT 1`)
+      .get(item, branch, item, branch, item, branch);
+  }
+
+  function staffInput(req: Request, res: Response, existingSalary?: SQLInputValue) {
+    const body = requestBody(req);
+    const { id: branch, accessibleBranches } = scope(res);
+    const team = body.team === undefined ? branch : body.team;
+    if (!validBranchId(team)) throw new ApiError(400, "Choose a store branch for Team.");
+    if (!accessibleBranches.some(entry => entry.id === team)) throw new ApiError(403, "This team is unavailable to your account.");
+    return {
+      name: text(body.name, "Name", 100),
+      role: text(body.role, "Role", 80),
+      salary: body.salary === undefined ? existingSalary ?? null
+        : body.salary === null ? null : decimal(body.salary, "Salary", 0, 10000000),
+      team,
+    };
+  }
+
+  async function shiftInput(req: Request, shiftId: string, branch: string): Promise<Shift> {
+    const body = requestBody(req);
+    const staff = id(body.staff);
+    await required(branch, "SELECT id FROM staff WHERE id = ?", staff, "Team member");
+    const day = text(body.day, "Date", 10);
+    const start = text(body.start, "Start time", 5);
+    const end = text(body.end, "End time", 5);
+    const date = new Date(day + "T00:00:00Z");
+    if (!/^[1-9]\d{3}-\d{2}-\d{2}$/.test(day) || !Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== day) {
+      throw new ApiError(400, "Enter a valid date in YYYY-MM-DD format.");
+    }
+    const time = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+    if (!time.test(start) || !time.test(end) || end <= start) {
+      throw new ApiError(400, "Enter valid times with the end time after the start time.");
+    }
+    const overlapping = await db.prepare("SELECT 1 FROM shifts WHERE staff = ? AND day = ? AND start < ? AND \"end\" > ? AND id <> ? AND branch_id = ?")
+      .get(staff, day, end, start, shiftId, branch);
+    if (overlapping) throw new ApiError(409, "This person already has an overlapping shift.");
+    return { staff, day, start, end };
+  }
+
+  router.get("/workspace", async (_req, res) => res.json(await db.transaction(() => workspace(scope(res)), "read")));
+  router.get("/inventory/items", async (_req, res) => res.json(await items(scope(res).id)));
+  router.get("/inventory/movements", async (_req, res) => res.json(await movements(scope(res).id)));
+  router.get("/purchase-orders", async (_req, res) => res.json(await orders(scope(res).id)));
+  router.get("/purchase-orders/:id", async (req, res) => {
+    res.json(await required(scope(res).id, `SELECT ${orderFields} FROM orders WHERE id = ?`, id(req.params.id), "Purchase order"));
+  });
+  router.get("/shifts", async (_req, res) => res.json(await shifts(scope(res).id)));
+  router.get("/shifts/:id", async (req, res) => {
+    res.json(await required(scope(res).id, `SELECT ${shiftFields} FROM shifts WHERE id = ?`, req.params.id, "Shift"));
+  });
+  router.get("/staff", async (_req, res) => res.json(await staff(scope(res).id)));
+  router.get("/sales", async (req, res) => {
+    const period = salesPeriod(req.query.from, req.query.to);
+    res.json(await loyverse.sales(scope(res).branches, period));
+  });
+  router.get("/sales/export/:format", async (req, res) => {
+    const format = req.params.format;
+    if (format !== "csv" && format !== "xlsx" && format !== "pdf") throw new ApiError(404, "Unknown export format.");
+    const period = salesPeriod(req.query.from, req.query.to);
+    const { id: branch, branches } = scope(res);
+    const sales = await loyverse.sales(branches, period);
+    const result = await salesReportExport(format, sales, branch === "all" ? "All Branches" : branches[0].name);
+    res.attachment(`495-kitchen-${branch}-sales-${period.from}-${period.to}.${format}`).type(result.contentType).send(result.content);
+  });
+  router.get("/activity", async (req, res) => {
+    requireAdmin(scope(res).isAdmin);
+    const page = req.query.page === undefined ? 1 : id(req.query.page);
+    const limit = req.query.limit === undefined ? 20 : id(req.query.limit);
+    if (limit > 100 || !Number.isSafeInteger((page - 1) * limit)) throw new ApiError(400, "Invalid activity pagination.");
+    const { q, from, to } = req.query;
+    if (q !== undefined && (typeof q !== "string" || q.length > 160)) throw new ApiError(400, "Activity search is limited to 160 characters.");
+    const start = activityDay(from, "start");
+    const end = activityDay(to, "end");
+    if (start !== null && end !== null && start > end) throw new ApiError(400, "The end date must be on or after the start date.");
+    const branch = activityWhere(scope(res).id);
+    const conditions = [branch.sql];
+    const values: SQLInputValue[] = [...branch.values];
+    if (q?.trim()) {
+      const search = "%" + q.trim().toLowerCase().replace(/[!%_]/g, value => "!" + value) + "%";
+      conditions.push("(LOWER(title) LIKE ? ESCAPE '!' OR LOWER(detail) LIKE ? ESCAPE '!' OR LOWER(actor) LIKE ? ESCAPE '!' OR LOWER(b.name) LIKE ? ESCAPE '!')");
+      values.push(search, search, search, search);
+    }
+    if (start !== null) { conditions.push("time >= ?"); values.push(new Date(start).toISOString()); }
+    if (end !== null) { conditions.push("time < ?"); values.push(new Date(end + 86400000).toISOString()); }
+    const query = `FROM activity JOIN branches b ON b.id = activity.branch_id WHERE ${conditions.join(" AND ")}`;
+    const result = await db.transaction(async () => {
+      const count = await db.prepare(`SELECT COUNT(*) AS total ${query}`).get(...values);
+      const rows = await db.prepare(`SELECT ${logFields}
+        ${query} ORDER BY time DESC, activity.id DESC LIMIT ? OFFSET ?`).all(...values, limit, (page - 1) * limit);
+      return { rows, total: Number(count?.total ?? 0), page, limit };
+    }, "read");
+    res.json(result);
+  });
+
+  async function report(res: Response) {
+    const { id: branch, branches } = scope(res);
+    const where = branchWhere(branch);
+    const rows = await db.prepare(`
+      SELECT branch_id AS "branchId", COUNT(*) AS orders,
+        SUM(CASE WHEN status = 'Pending approval' THEN 1 ELSE 0 END) AS pending,
+        SUM(CASE WHEN status = 'Approved' THEN 1 ELSE 0 END) AS approved,
+        SUM(CASE WHEN status = 'Received' THEN 1 ELSE 0 END) AS received,
+        SUM(CASE WHEN unit_cost IS NULL THEN 1 ELSE 0 END) AS unpriced,
+        SUM(ROUND(CAST(quantity AS BIGINT) * unit_cost / 100.0)) AS "knownCost"
+      FROM orders WHERE ${where.sql} GROUP BY branch_id
+    `).all(...where.values);
+    return orderReport(branch, branches, rows);
+  }
+
+  router.get("/reports", async (_req, res) => res.json(await report(res)));
+  router.get("/reports/export/:format", async (req, res) => {
+    const format = req.params.format;
+    if (format !== "csv" && format !== "xlsx" && format !== "pdf") throw new ApiError(404, "Unknown export format.");
+    const result = await reportExport(format, await report(res));
+    res.attachment(`495-kitchen-${scope(res).id}-orders.${format}`).type(result.contentType).send(result.content);
+  });
+
+  router.post("/inventory/items", (req, res) => write(res, async branch => {
+    const { name, category, unit, minimum, cost } = itemInput(req);
+    await db.prepare("INSERT INTO items (name, category, unit, minimum, cost, branch_id) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(name, category, unit, minimum, cost, branch);
+    return ["Ingredient added", name];
+  }, 201));
+
+  router.patch("/inventory/items/:id", (req, res) => write(res, async branch => {
+    const item = await ingredient(branch, id(req.params.id));
+    const { name, category, unit, minimum, cost } = itemInput(req);
+    if (item.unit !== unit && await itemHasHistory(item.id, branch)) {
+      throw new ApiError(409, "The unit cannot change while an ingredient has a movement, order, or product recipe.");
+    }
+    await db.prepare("UPDATE items SET name = ?, category = ?, unit = ?, minimum = ?, cost = ? WHERE id = ? AND branch_id = ?")
+      .run(name, category, unit, minimum, cost, item.id, branch);
+    return ["Ingredient updated", name];
+  }));
+
+  router.delete("/inventory/items/:id", (req, res) => write(res, async branch => {
+    const item = await ingredient(branch, id(req.params.id));
+    if (await itemHasHistory(item.id, branch)) throw new ApiError(409, "Ingredients with movements, orders, or product recipes cannot be removed.");
+    await db.prepare("DELETE FROM items WHERE id = ? AND branch_id = ?").run(item.id, branch);
+    return ["Ingredient removed", String(item.name)];
+  }));
+
+  router.post("/inventory/movements", (req, res) => write(res, async branch => {
+    const body = requestBody(req);
+    const item = await ingredient(branch, id(body.item));
+    const reason = text(body.reason, "Reason", 160);
+    const amount = decimal(body.quantity, "Quantity", 0.01) * 10000;
+    if (body.kind !== "Receive" && body.kind !== "Waste" && body.kind !== "Use") {
+      throw new ApiError(400, "Choose Stock In, Kitchen Use, or Waste.");
+    }
+    const delta = body.kind === "Receive" ? amount : -amount;
+    const balance = (await db.prepare("SELECT COALESCE(SUM(quantity), 0) AS total FROM movements WHERE item = ? AND branch_id = ?")
+      .get(item.id, branch))!;
+    if (Number(balance.total) + delta < 0) {
+      throw new ApiError(409, "Cannot remove more than the available ingredient stock.");
+    }
+    await addMovement.run(randomUUID(), item.id, delta, reason, new Date().toISOString(), null, branch);
+    return ["Stock movement recorded", `${item.name} · ${delta > 0 ? "+" : ""}${delta / 1000000} ${item.unit} · ${reason}`];
+  }, 201));
+
+  router.post("/purchase-orders", (req, res) => write(res, async branch => {
+    const { supplier, item, amount, unitCost } = await orderInput(req, branch);
+    const order = await db.prepare("INSERT INTO orders (supplier, item, quantity, unit_cost, branch_id) VALUES (?, ?, ?, ?, ?) RETURNING id")
+      .get(supplier, item, amount, unitCost, branch);
+    return ["Purchase order created", `PO-${order!.id} · ${supplier}`];
+  }, 201));
+
+  router.patch("/purchase-orders/:id", (req, res) => write(res, async branch => {
+    const order = await pendingOrder(req, branch);
+    const { supplier, item, amount, unitCost } = await orderInput(req, branch);
+    await db.prepare("UPDATE orders SET supplier = ?, item = ?, quantity = ?, unit_cost = ? WHERE id = ? AND branch_id = ?")
+      .run(supplier, item, amount, unitCost, order.id, branch);
+    return ["Purchase order updated", `PO-${order.id} · ${supplier}`];
+  }));
+
+  router.delete("/purchase-orders/:id", (req, res) => write(res, async branch => {
+    const order = await pendingOrder(req, branch);
+    await db.prepare("DELETE FROM orders WHERE id = ? AND branch_id = ?").run(order.id, branch);
+    return ["Purchase order removed", `PO-${order.id}`];
+  }));
+
+  router.post("/purchase-orders/:id/approve", (req, res) => write(res, async branch => {
+    const order = await pendingOrder(req, branch);
+    await ingredient(branch, order.item);
+    await db.prepare("UPDATE orders SET status = 'Approved' WHERE id = ? AND branch_id = ?").run(order.id, branch);
+    return ["Purchase approved", `PO-${order.id}`];
+  }));
+
+  router.post("/staff", (req, res) => write(res, async branch => {
+    const { name, role, salary, team } = staffInput(req, res);
+    if (team !== branch) throw new ApiError(400, "Team must match the branch for this request.");
+    await db.prepare("INSERT INTO staff (name, role, salary, branch_id) VALUES (?, ?, ?, ?)").run(name, role, salary, team);
+    return ["Team member added", name];
+  }, 201));
+
+  router.patch("/staff/:id", (req, res) => write(res, async branch => {
+    const member = await required(branch, "SELECT id, salary FROM staff WHERE id = ?", id(req.params.id), "Team member");
+    const { name, role, salary, team } = staffInput(req, res, member.salary);
+    if (team !== branch) {
+      const destination = await db.prepare("SELECT name FROM branches WHERE id = ? AND active = 1").get(team);
+      if (!destination) throw new ApiError(409, "Choose an active store branch for Team.");
+      if (await db.prepare("SELECT 1 FROM shifts WHERE staff = ? LIMIT 1").get(member.id)) {
+        throw new ApiError(409, "Team cannot change while the staff member has shifts at the current branch.");
+      }
+      await db.prepare("UPDATE staff SET name = ?, role = ?, salary = ?, branch_id = ? WHERE id = ? AND branch_id = ?")
+        .run(name, role, salary, team, member.id, branch);
+      return ["Team member transferred", `${name} · ${destination.name}`];
+    }
+    await db.prepare("UPDATE staff SET name = ?, role = ?, salary = ? WHERE id = ? AND branch_id = ?")
+      .run(name, role, salary, member.id, branch);
+    return ["Team member updated", name];
+  }));
+
+  router.delete("/staff/:id", (req, res) => write(res, async branch => {
+    const member = await required(branch, "SELECT id, name FROM staff WHERE id = ?", id(req.params.id), "Team member");
+    if (await db.prepare("SELECT 1 FROM shifts WHERE staff = ? AND branch_id = ? LIMIT 1").get(member.id, branch)) {
+      throw new ApiError(409, "Team members with scheduled shifts cannot be removed.");
+    }
+    await db.prepare("DELETE FROM staff WHERE id = ? AND branch_id = ?").run(member.id, branch);
+    return ["Team member removed", String(member.name)];
+  }));
+
+  router.post("/purchase-orders/:id/receive", (req, res) => write(res, async branch => {
+    const order = await purchase(req, branch);
+    if (order.status !== "Approved") throw new ApiError(409, "Only approved orders with an outstanding delivery can be received.");
+    const remaining = order.quantity - order.received;
+    if (remaining <= 0) throw new ApiError(409, "This order has no outstanding quantity.");
+    const item = await ingredient(branch, order.item);
+    await addMovement.run(randomUUID(), order.item, remaining * 10000, `Received PO-${order.id}`, new Date().toISOString(), order.id, branch);
+    await db.prepare("UPDATE orders SET received = quantity, status = 'Received' WHERE id = ? AND branch_id = ?").run(order.id, branch);
+    return ["Remaining delivery received", `PO-${order.id} · ${remaining / 100} ${item.unit} ${item.name}`];
+  }));
+
+  router.post("/shifts", (req, res) => write(res, async branch => {
+    const shiftId = randomUUID();
+    const { staff, day, start, end } = await shiftInput(req, shiftId, branch);
+    await db.prepare(`INSERT INTO shifts (id, staff, day, start, "end", branch_id) VALUES (?, ?, ?, ?, ?, ?)`).run(shiftId, staff, day, start, end, branch);
+    const member = await required(branch, "SELECT name FROM staff WHERE id = ?", staff, "Team member");
+    return ["Shift added", `${member.name} · ${day} · ${start}–${end}`];
+  }, 201));
+
+  router.patch("/shifts/:id", (req, res) => write(res, async branch => {
+    const shiftId = req.params.id;
+    await required(branch, "SELECT id FROM shifts WHERE id = ?", shiftId, "Shift");
+    const { staff, day, start, end } = await shiftInput(req, shiftId, branch);
+    await db.prepare("UPDATE shifts SET staff = ?, day = ?, start = ?, \"end\" = ? WHERE id = ? AND branch_id = ?").run(staff, day, start, end, shiftId, branch);
+    const member = await required(branch, "SELECT name FROM staff WHERE id = ?", staff, "Team member");
+    return ["Shift updated", `${member.name} · ${day} · ${start}–${end}`];
+  }));
+
+  router.delete("/shifts/:id", (req, res) => write(res, async branch => {
+    const shiftId = req.params.id;
+    const shift = await required(branch, "SELECT staff.name, shifts.day FROM shifts JOIN staff ON staff.id = shifts.staff AND staff.branch_id = shifts.branch_id WHERE shifts.id = ?", shiftId, "Shift", "shifts.branch_id");
+    await db.prepare("DELETE FROM shifts WHERE id = ? AND branch_id = ?").run(shiftId, branch);
+    return ["Shift removed", `${shift.name} · ${shift.day}`];
+  }));
+
+  return router;
+}
+
+export const handleApiError: ErrorRequestHandler = (error, _req, res, next) => {
+  if (res.headersSent) {
+    next(error);
+    return;
+  }
+  if (error instanceof ApiError || error instanceof LoyverseError || error instanceof PosError) {
+    res.status(error.status).json({ error: error.message });
+    return;
+  }
+  if (error?.type === "entity.parse.failed" || error?.type === "entity.too.large") {
+    res.status(error.status).json({ error: error.status === 413 ? "Request body is too large." : "Invalid JSON body." });
+    return;
+  }
+  if (error?.status === 415) {
+    res.status(415).json({ error: "Unsupported request encoding." });
+    return;
+  }
+  console.error("Unexpected API error.");
+  res.status(500).json({ error: "The API could not complete the request." });
+};
