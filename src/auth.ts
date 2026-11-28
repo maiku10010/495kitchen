@@ -137,8 +137,8 @@ export function authentication(db: Store, origin: URL) {
         return;
       }
       const replacement = req.body?.newPassword;
-      if (typeof replacement !== "string" || replacement.length < 12 || Buffer.byteLength(replacement) > 1024) {
-        res.status(400).json({ error: "Use a new password of at least 12 characters and at most 1024 bytes." });
+      if (typeof replacement !== "string" || replacement.length !== 8) {
+        res.status(400).json({ error: "Use a new password of exactly 8 characters." });
         return;
       }
       if (password === replacement) {
@@ -163,7 +163,7 @@ export function authentication(db: Store, origin: URL) {
       return;
     }
     if (!account || account.must_change_password === 1) {
-      res.status(403).json({ error: "Set a new staff password before signing in." });
+      res.status(403).json({ error: "Set a new staff password before signing in.", code: "STAFF_PASSWORD_SETUP_REQUIRED" });
       return;
     }
     const token = randomBytes(32).toString("hex");
