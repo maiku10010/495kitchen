@@ -9,6 +9,7 @@
     "build": "npm run prisma:generate && tsc",
     "start": "node dist/server.js",
     "account:create": "npm run prisma:generate && tsx src/create-account.ts",
+    "account:provision-staff": "npm run prisma:generate && tsx src/provision-staff.ts",
     "branch:create": "npm run prisma:generate && tsx src/create-branch.ts",
     "loyverse:stores": "tsx src/list-loyverse-stores.ts",
     "prisma:generate": "prisma generate",

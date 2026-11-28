@@ -63,7 +63,11 @@ export function authentication(db: Store, origin: URL) {
     if (!tokenPattern.test(token)) return null;
     const tokenHash = digest(token);
     const username = await db.sessions.find(tokenHash, Date.now());
-    return username ? { username, csrfToken: csrfFor(token), tokenHash } : null;
+    if (!username) return null;
+    const account = await db.prepare("SELECT staff_id, must_change_password FROM accounts WHERE username = ?").get(username);
+    if (!account) return null;
+    return { username, csrfToken: csrfFor(token), tokenHash, staffId: account.staff_id,
+      mustChangePassword: account.must_change_password === 1 };
   }
 
   const requireSession: RequestHandler = async (req, res, next) => {
@@ -85,9 +89,9 @@ export function authentication(db: Store, origin: URL) {
   };
 
   router.get("/session", requireSession, async (req, res) => {
-    const { username, csrfToken } = res.locals.session;
+    const { username, csrfToken, mustChangePassword, staffId } = res.locals.session;
     const access = req.query.include === "branches" ? await branchAccess(db, username) : undefined;
-    res.json({ username, csrfToken, access });
+    res.json({ username, csrfToken, access, staffAccount: staffId != null || undefined, mustChangePassword: mustChangePassword || undefined });
   });
 
   router.post("/login", json({ limit: "4kb" }), async (req, res) => {
@@ -130,6 +134,8 @@ export function authentication(db: Store, origin: URL) {
     const token = randomBytes(32).toString("hex");
     const created = await db.transaction(async () => {
       if (await session(req)) return false;
+      const latest = await db.accounts.find(username);
+      if (latest?.passwordHash !== record.passwordHash) return false;
       await db.sessions.replace(record.id, digest(token), Date.now() + sessionDuration);
       return true;
     });
@@ -139,7 +145,43 @@ export function authentication(db: Store, origin: URL) {
     }
     res.cookie(cookie, token, { ...cookieOptions, maxAge: sessionDuration });
     const access = req.query.include === "branches" ? await branchAccess(db, username) : undefined;
-    res.json({ username, csrfToken: csrfFor(token), access });
+    const account = await db.prepare("SELECT staff_id, must_change_password FROM accounts WHERE username = ?").get(username);
+    res.json({ username, csrfToken: csrfFor(token), access, staffAccount: account?.staff_id != null || undefined,
+      mustChangePassword: account?.must_change_password === 1 || undefined });
+  });
+
+  router.post("/change-password", requireSession, json({ limit: "4kb" }), async (req, res) => {
+    const { username, tokenHash, mustChangePassword } = res.locals.session;
+    if (!mustChangePassword) {
+      res.status(409).json({ error: "This account does not require a first-login password change." });
+      return;
+    }
+    const password = req.body?.password;
+    if (typeof password !== "string" || password.length < 12 || Buffer.byteLength(password) > 1024) {
+      res.status(400).json({ error: "Use a password of at least 12 characters and at most 1024 bytes." });
+      return;
+    }
+    const existing = await db.accounts.find(username);
+    if (!existing || (await passwordHash(password, existing.salt)).toString("hex") === existing.passwordHash) {
+      res.status(400).json({ error: "Choose a password different from your temporary password." });
+      return;
+    }
+    const salt = randomBytes(16).toString("hex");
+    const hash = (await passwordHash(password, salt)).toString("hex");
+    const updated = await db.transaction(async () => {
+      if (!await db.sessions.find(tokenHash, Date.now())) return false;
+      const changed = await db.prepare(`UPDATE accounts SET salt = ?, password_hash = ?, must_change_password = 0
+        WHERE username = ? AND must_change_password = 1 AND password_hash = ?`).run(salt, hash, username, existing.passwordHash);
+      if (!changed.changes) return false;
+      await db.sessions.remove(tokenHash);
+      return true;
+    });
+    if (!updated) {
+      res.status(409).json({ error: "The session changed. Sign in again." });
+      return;
+    }
+    res.clearCookie(cookie, cookieOptions);
+    res.json({ ok: true });
   });
 
   router.post("/logout", requireSession, async (_req, res) => {

@@ -169,8 +169,8 @@ export function operationsRouter(db: Store, loyverse = createLoyverseClient({
       (page === undefined ? "" : ` LIMIT 51 OFFSET ${(page - 1) * 50}`));
   const shiftFields = `id, staff, day, start, "end", branch_id AS "branchId"`;
   const shifts = (branch: string) => list(branch, `SELECT ${shiftFields} FROM shifts`, "ORDER BY day, start, staff, id");
-  const staff = (branch: string) => list(branch, `SELECT id, name, role, branch_id AS "branchId",
-    CAST(salary / 100.0 AS DOUBLE PRECISION) AS salary, branch_id AS team FROM staff`, "ORDER BY LOWER(name), id");
+  const staff = ({ id, isAdmin }: Pick<BranchScope, "id" | "isAdmin">) => list(id, `SELECT id, name, role, branch_id AS "branchId",
+    branch_id AS team${isAdmin ? ", CAST(salary / 100.0 AS DOUBLE PRECISION) AS salary" : ""} FROM staff`, "ORDER BY LOWER(name), id");
   const logFields = `activity.id, title, detail, time, actor, activity.branch_id AS "branchId", b.name AS "branchName"`;
   const addMovement = db.prepare("INSERT INTO movements (id, item, quantity, reason, time, purchase_order, branch_id) VALUES (?, ?, ?, ?, ?, ?, ?)");
 
@@ -195,7 +195,7 @@ export function operationsRouter(db: Store, loyverse = createLoyverseClient({
       movements: full ? history : history.slice(0, 50),
       moreMovements: !full && history.length > 50,
       shifts: full || view === "team" ? await shifts(branch) : [],
-      staff: full || view === "team" ? await staff(branch) : [],
+      staff: full || view === "team" ? await staff({ id: branch, isAdmin }) : [],
       logs: full && isAdmin ? await db.prepare(`SELECT ${logFields} FROM activity JOIN branches b ON b.id = activity.branch_id
         WHERE ${where.sql} ORDER BY time DESC, activity.id DESC LIMIT 4`).all(...where.values) : [],
     };
@@ -207,7 +207,7 @@ export function operationsRouter(db: Store, loyverse = createLoyverseClient({
     const result = await db.transaction(async () => {
       const [title, detail] = await action(branch);
       await insertLog.run(randomUUID(), title, detail, new Date().toISOString(), branch, res.locals.session.username);
-      return res.locals.ackOnly ? { title } : { title, workspace: await workspace(current) };
+      return res.locals.ackOnly || res.locals.session.staffId != null ? { title } : { title, workspace: await workspace(current) };
     });
     res.status(status).json(result);
   }
@@ -312,7 +312,12 @@ export function operationsRouter(db: Store, loyverse = createLoyverseClient({
       return { ingredients: Number(counts?.ingredients), low: Number(counts?.low), pending: Number(counts?.pending), shifts, logs };
     }, "read"));
   });
-  router.get("/inventory/items", async (_req, res) => res.json(await items(scope(res).id)));
+  router.get("/inventory/items", async (_req, res) => {
+    const branch = scope(res).id;
+    res.json(res.locals.session.staffId == null ? await items(branch) : await db.prepare(
+      "SELECT id, name, unit FROM items WHERE branch_id = ? AND is_ingredient = 1 ORDER BY LOWER(name), id",
+    ).all(branch));
+  });
   router.get("/inventory/movements", async (_req, res) => res.json(await movements(scope(res).id)));
   router.get("/purchase-orders", async (_req, res) => res.json(await orders(scope(res).id)));
   router.get("/purchase-orders/:id", async (req, res) => {
@@ -322,7 +327,14 @@ export function operationsRouter(db: Store, loyverse = createLoyverseClient({
   router.get("/shifts/:id", async (req, res) => {
     res.json(await required(scope(res).id, `SELECT ${shiftFields} FROM shifts WHERE id = ?`, req.params.id, "Shift"));
   });
-  router.get("/staff", async (_req, res) => res.json(await staff(scope(res).id)));
+  router.get("/staff", async (_req, res) => res.json(await staff(scope(res))));
+  router.get("/staff-schedule", async (_req, res) => {
+    const staffId = res.locals.session.staffId;
+    if (staffId == null) throw new ApiError(403, "This account is not linked to a staff member.");
+    res.json(await db.prepare(`SELECT id, day, start, "end" FROM shifts
+      WHERE staff = ? AND branch_id = ? ORDER BY day, start`).all(staffId, scope(res).id));
+  });
+
   router.get("/sales", async (req, res) => {
     const period = salesPeriod(req.query.from, req.query.to);
     res.json(await loyverse.sales(scope(res).branches, period));
@@ -461,6 +473,7 @@ export function operationsRouter(db: Store, loyverse = createLoyverseClient({
   }));
 
   router.post("/staff", (req, res) => write(res, async branch => {
+    requireAdmin(scope(res).isAdmin);
     const { name, role, salary, team } = staffInput(req, res);
     if (team !== branch) throw new ApiError(400, "Team must match the branch for this request.");
     await db.prepare("INSERT INTO staff (name, role, salary, branch_id) VALUES (?, ?, ?, ?)").run(name, role, salary, team);
@@ -468,6 +481,7 @@ export function operationsRouter(db: Store, loyverse = createLoyverseClient({
   }, 201));
 
   router.patch("/staff/:id", (req, res) => write(res, async branch => {
+    requireAdmin(scope(res).isAdmin);
     const member = await required(branch, "SELECT id, salary FROM staff WHERE id = ?", id(req.params.id), "Team member");
     const { name, role, salary, team } = staffInput(req, res, member.salary);
     if (team !== branch) {
@@ -486,6 +500,7 @@ export function operationsRouter(db: Store, loyverse = createLoyverseClient({
   }));
 
   router.delete("/staff/:id", (req, res) => write(res, async branch => {
+    requireAdmin(scope(res).isAdmin);
     const member = await required(branch, "SELECT id, name FROM staff WHERE id = ?", id(req.params.id), "Team member");
     if (await db.prepare("SELECT 1 FROM shifts WHERE staff = ? AND branch_id = ? LIMIT 1").get(member.id, branch)) {
       throw new ApiError(409, "Team members with scheduled shifts cannot be removed.");
@@ -506,6 +521,7 @@ export function operationsRouter(db: Store, loyverse = createLoyverseClient({
   }));
 
   router.post("/shifts", (req, res) => write(res, async branch => {
+    requireAdmin(scope(res).isAdmin);
     const shiftId = randomUUID();
     const { staff, day, start, end } = await shiftInput(req, shiftId, branch);
     await db.prepare(`INSERT INTO shifts (id, staff, day, start, "end", branch_id) VALUES (?, ?, ?, ?, ?, ?)`).run(shiftId, staff, day, start, end, branch);
@@ -514,6 +530,7 @@ export function operationsRouter(db: Store, loyverse = createLoyverseClient({
   }, 201));
 
   router.patch("/shifts/:id", (req, res) => write(res, async branch => {
+    requireAdmin(scope(res).isAdmin);
     const shiftId = req.params.id;
     await required(branch, "SELECT id FROM shifts WHERE id = ?", shiftId, "Shift");
     const { staff, day, start, end } = await shiftInput(req, shiftId, branch);
@@ -523,6 +540,7 @@ export function operationsRouter(db: Store, loyverse = createLoyverseClient({
   }));
 
   router.delete("/shifts/:id", (req, res) => write(res, async branch => {
+    requireAdmin(scope(res).isAdmin);
     const shiftId = req.params.id;
     const shift = await required(branch, "SELECT staff.name, shifts.day FROM shifts JOIN staff ON staff.id = shifts.staff AND staff.branch_id = shifts.branch_id WHERE shifts.id = ?", shiftId, "Shift", "shifts.branch_id");
     await db.prepare("DELETE FROM shifts WHERE id = ? AND branch_id = ?").run(shiftId, branch);

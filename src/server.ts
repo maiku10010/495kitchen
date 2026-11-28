@@ -24,7 +24,20 @@ app.get("/api/health", (_req, res) => {
 });
 
 app.use("/api/auth", auth.router);
-app.use("/api", auth.requireSession, express.json({ limit: "16kb" }));
+app.use("/api", auth.requireSession, (req, res, next) => {
+  const { mustChangePassword, staffId } = res.locals.session;
+  if (mustChangePassword) {
+    res.status(403).json({ error: "Change your temporary password before using the app." });
+    return;
+  }
+  const read = req.method === "GET" || req.method === "HEAD";
+  if (staffId != null && !(read && ["/branches", "/staff-schedule", "/inventory/items"].includes(req.path)) &&
+      !(req.method === "POST" && req.path === "/inventory/movements")) {
+    res.status(403).json({ error: "This action is unavailable to staff accounts." });
+    return;
+  }
+  next();
+}, express.json({ limit: "16kb" }));
 app.use("/api/admin/pos", pos.router);
 app.use("/api", operationsRouter(db, loyverse), (_req, res) => {
   res.status(404).json({ error: "API route not found." });

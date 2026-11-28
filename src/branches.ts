@@ -15,9 +15,10 @@ export async function branchAccess(db: Store, username: string): Promise<BranchA
   const rows = await db.prepare(`
     SELECT a.access_role AS role, b.id, b.name
     FROM accounts a
-    LEFT JOIN branches b ON b.active = 1 AND (a.access_role = 'admin' OR EXISTS (
+    LEFT JOIN staff s ON s.id = a.staff_id
+    LEFT JOIN branches b ON b.active = 1 AND (s.branch_id = b.id OR (a.staff_id IS NULL AND (a.access_role = 'admin' OR EXISTS (
       SELECT 1 FROM branch_memberships m WHERE m.account_id = a.id AND m.branch_id = b.id
-    ))
+    ))))
     WHERE a.username = ? ORDER BY LOWER(b.name), b.id
   `).all(username);
   const branches = rows.flatMap(row => typeof row.id === "string" ? [{ id: row.id, name: String(row.name) }] : []);
