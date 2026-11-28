@@ -273,6 +273,15 @@ test("API access, browser sessions, and branch isolation", async () => {
     const adminWrite = { session: admin, origin: frontend, method: "POST" };
     const operatorRead = { session: operator };
     const operatorWrite = { ...operatorRead, origin: frontend, method: "POST" };
+    const attendanceCsv = "User ID,Date,Clock In,Clock Out,Status\n001,2026-11-28,08:00:00,,Normal";
+    await call("/attendance/preview?branchId=south", 403, {
+      ...operatorWrite, payload: { csv: attendanceCsv },
+    });
+    const { body: attendancePreview } = await call("/attendance/preview?branchId=south", 200, {
+      ...adminWrite, payload: { csv: attendanceCsv },
+    });
+    assert.equal(attendancePreview.rows[0].scannerUserId, "001");
+    assert.deepEqual(attendancePreview.rows[0].flags, ["missing_clock_out"]);
     assert.deepEqual((await call("/branches", 200, operatorRead)).body, {
       branches: [{ id: "south", name: "South branch" }], canViewAll: false, defaultBranchId: "south",
     });
@@ -322,7 +331,7 @@ test("API access, browser sessions, and branch isolation", async () => {
     assert.deepEqual(southOrder.workspace.logs, []);
     const southId = southOrder.workspace.orders[0].id;
     await call("/purchase-orders/" + southId + "?branchId=main", 404, { session: admin });
-    await call("/shifts?branchId=south", 404, { ...operatorWrite, payload: { staff: 1, day: "2026-11-27", start: "09:00", end: "17:00" } });
+    await call("/shifts?branchId=south", 404, { ...adminWrite, payload: { staff: 1, day: "2026-11-27", start: "09:00", end: "17:00" } });
     const audit = await call("/activity?branchId=south&q=south+branch&from=2000-01-01&to=2099-12-31&limit=1&page=2", 200, { session: admin });
     assert.equal(audit.body.total, 2);
     assert.equal(audit.body.rows.length, 1);
@@ -341,10 +350,17 @@ test("API access, browser sessions, and branch isolation", async () => {
     });
     assert.equal(transferred.workspace.staff.length, 0);
     const { body: southStaff } = await call("/staff?branchId=south", 200, operatorRead);
-    assert.deepEqual(southStaff[0], { id: 1, name: "Existing staff", role: "Lead cook", salary: null, team: "south", branchId: "south" });
+    assert.deepEqual(southStaff[0], { id: 1, name: "Existing staff", role: "Lead cook", team: "south", branchId: "south" });
+    const { body: operatorWorkspace } = await call("/workspace?branchId=south", 200, operatorRead);
+    assert.equal(Object.hasOwn(operatorWorkspace.staff[0], "salary"), false);
+    await call("/staff/1?branchId=south", 403, {
+      ...operatorWrite, method: "PATCH", payload: { name: "Existing staff", role: "Lead cook", salary: 1 },
+    });
     const returnToMain = { name: "Existing staff", role: "Lead cook", team: "main" };
     await call("/staff/1?branchId=south", 403, { ...operatorWrite, method: "PATCH", payload: returnToMain });
-    await call("/shifts?branchId=south", 201, { ...operatorWrite, payload: { staff: 1, day: "2026-11-27", start: "09:00", end: "17:00" } });
+    const shiftPayload = { staff: 1, day: "2026-11-27", start: "09:00", end: "17:00" };
+    await call("/shifts?branchId=south", 403, { ...operatorWrite, payload: shiftPayload });
+    await call("/shifts?branchId=south", 201, { ...adminWrite, payload: shiftPayload });
     await call("/staff/1?branchId=south", 409, { ...adminWrite, method: "PATCH", payload: returnToMain });
     const { body: report } = await call("/reports?branchId=all", 200, { session: admin });
     assert.equal(report.totals.orders, 2);
@@ -368,6 +384,33 @@ test("API access, browser sessions, and branch isolation", async () => {
         assert.doesNotMatch(file.toString("utf8"), /Main branch/);
       }
     }
+    const dateFixture = new DatabaseSync(database);
+    try {
+      const updateMove = dateFixture.prepare("UPDATE movements SET time = ? WHERE id = ?");
+      updateMove.run("2026-11-27T15:59:59.999Z", consumed.workspace.movements[0].id);
+      updateMove.run("2026-11-27T16:00:00.000Z", consumed.workspace.movements[1].id);
+      const updateOrderEvent = dateFixture.prepare("UPDATE activity SET time = ? WHERE branch_id = ? AND title = 'Purchase order created'");
+      updateOrderEvent.run("2026-11-27T15:59:59.999Z", "south");
+      updateOrderEvent.run("2026-11-27T16:00:00.000Z", "main");
+    } finally {
+      dateFixture.close();
+    }
+    const range = "&from=2026-11-27&to=2026-11-27";
+    const ledger = await call("/workspace?branchId=south&view=movements" + range, 200, operatorRead);
+    assert.deepEqual(ledger.body.movements.map(move => move.id), [consumed.workspace.movements[0].id]);
+    assert.equal(ledger.body.items[0].onHand, 1.25);
+    assert.equal(ledger.body.moreMovements, false);
+    await call("/workspace?branchId=south&view=movements&from=2026-11-28&to=2026-11-27", 400, operatorRead);
+    const schedule = await call("/workspace?branchId=south&view=team" + range, 200, operatorRead);
+    assert.deepEqual(schedule.body.shifts.map(shift => shift.day), ["2026-11-27"]);
+    const dashboard = await call("/overview?branchId=south" + range, 200, { session: admin });
+    assert.deepEqual(dashboard.body.shifts.map(shift => shift.day), ["2026-11-27"]);
+    assert.ok(dashboard.body.logs.some(log => log.title === "Purchase order created"));
+    const rangedOrders = await call("/reports?branchId=all" + range, 200, { session: admin });
+    assert.deepEqual(rangedOrders.body.rows.map(row => [row.id, row.orders]), [["main", 0], ["south", 1]]);
+    const rangedExport = await fetch(api + "/reports/export/csv?branchId=all" + range, { headers: { Cookie: admin.cookie } });
+    assert.equal(rangedExport.status, 200);
+    assert.match(await rangedExport.text(), /"South branch",1,1,0,0,0,30\.5,"2026-11-27","2026-11-27"/);
     const adminEdit = { ...adminWrite, method: "PATCH" };
     const { body: stores } = await call("/admin/stores", 201, { ...adminWrite, payload: { id: "east", name: "East store" } });
     assert.ok(stores.some(store => store.id === "east" && store.active));
@@ -385,6 +428,56 @@ test("API access, browser sessions, and branch isolation", async () => {
     });
     await call("/admin/stores/south", 200, { ...adminEdit, payload: { active: true } });
     assert.deepEqual((await call("/workspace?branchId=south", 200, operatorRead)).body.items, [{ ...southItem, onHand: 1.25 }]);
+    await stop();
+    create("staff-test", "south");
+    const staffDb = new DatabaseSync(database);
+    try {
+      staffDb.prepare("UPDATE accounts SET staff_id = 1, must_change_password = 1 WHERE username = ?").run("staff-test");
+    } finally {
+      staffDb.close();
+    }
+    await start();
+    const signInStaff = async (secret, status = 200) => {
+      const { body, response } = await call("/auth/login?include=branches", status, {
+        method: "POST", origin: frontend, payload: { username: "staff-test", password: secret },
+      });
+      return { ...body, cookie: response.headers.get("set-cookie")?.split(";")[0] };
+    };
+    const pendingStaff = await signInStaff(password, 403);
+    assert.equal(pendingStaff.cookie, undefined);
+    assert.equal(pendingStaff.code, "STAFF_PASSWORD_SETUP_REQUIRED");
+    const activate = (current, newPassword, status) => call("/auth/activate-staff", status, {
+      method: "POST", origin: frontend, payload: { username: "staff-test", password: current, newPassword },
+    });
+    await activate(wrongPassword, password, 401);
+    await activate(password, "1234567", 400);
+    await activate(password, "123456789", 400);
+    const newStaffPassword = randomBytes(6).toString("base64url");
+    const activated = await activate(password, newStaffPassword, 200);
+    assert.equal(activated.response.headers.get("set-cookie"), null);
+    await call("/auth/session", 401);
+    await signInStaff(password, 401);
+    const signedIn = await signInStaff(newStaffPassword);
+    assert.equal(signedIn.staffAccount, true);
+    assert.equal(signedIn.access.defaultBranchId, "south");
+    const ownSchedule = await call("/staff-schedule?branchId=south", 200, { session: signedIn });
+    assert.deepEqual(ownSchedule.body.map(shift => shift.day), ["2026-11-27"]);
+    await call("/staff?branchId=south", 403, { session: signedIn });
+    await call("/workspace?branchId=south", 403, { session: signedIn });
+    const closurePath = "/schedule-closures?branchId=south";
+    const closure = { day: "2026-11-28", reason: "Maintenance" };
+    await call(closurePath, 403, { ...operatorWrite, payload: closure });
+    await call(closurePath, 409, { ...adminWrite, payload: { ...closure, day: shiftPayload.day } });
+    await call(closurePath, 201, { ...adminWrite, payload: closure });
+    const planner = await call("/workspace?branchId=all&view=schedule&from=2026-11-23&to=2026-11-29", 200, { session: admin });
+    assert.deepEqual(planner.body.closures, [{ branchId: "south", ...closure }]);
+    await call("/shifts?branchId=south", 409, { ...adminWrite, payload: { ...shiftPayload, day: closure.day } });
+    const copy = { source: shiftPayload.day, target: closure.day, days: 1 };
+    await call("/schedule-copy?branchId=south", 409, { ...adminWrite, payload: copy });
+    await call("/schedule-closures/2026-11-28?branchId=south", 200, { ...adminWrite, method: "DELETE" });
+    await call("/schedule-copy?branchId=south", 201, { ...adminWrite, payload: copy });
+    const copied = await call("/staff-schedule?branchId=south", 200, { session: signedIn });
+    assert.deepEqual(copied.body.map(shift => shift.day), [shiftPayload.day, closure.day]);
   } finally {
     await stop();
     await rm(directory, { recursive: true, force: true });

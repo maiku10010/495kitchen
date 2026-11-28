@@ -68,7 +68,7 @@ export async function openStore() {
   }
 
   function prepare(sql: string) {
-    const fragments = sql.replace(/\b(FROM|JOIN|INTO|UPDATE) (items|orders|movements|staff|shifts|activity|accounts|branches|branch_memberships|pos_products|loyverse_product_mappings|pos_product_branches|product_recipes|loyverse_receipts|loyverse_receipt_lines|loyverse_receipt_review|loyverse_receipt_cursors)\b/g, "$1 kitchen.$2").split("?");
+    const fragments = sql.replace(/\b(FROM|JOIN|INTO|UPDATE) (items|orders|movements|staff|shifts|schedule_closures|activity|accounts|branches|branch_memberships|pos_products|loyverse_product_mappings|pos_product_branches|product_recipes|loyverse_receipts|loyverse_receipt_lines|loyverse_receipt_review|loyverse_receipt_cursors)\b/g, "$1 kitchen.$2").split("?");
     async function execute(method: "get" | "all" | "run", values: SQLInputValue[]) {
       const current = context.getStore();
       if (sqlite) {

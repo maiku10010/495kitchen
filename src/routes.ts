@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { AttendanceCsvError, previewAttendanceCsv } from "./attendance-csv.js";
 import { branchAccess, validBranchId, type Branch } from "./branches.js";
 import { createLoyverseClient, LoyverseError, salesPeriod } from "./loyverse.js";
 import { orderReport, reportExport, salesReportExport } from "./reports.js";
@@ -70,6 +71,23 @@ function activityDay(value: unknown, label: string) {
   if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== value) throw new ApiError(400, `Invalid ${label} date.`);
   return date.getTime() - 8 * 60 * 60 * 1000;
 }
+
+function requestedDateRange(from: unknown, to: unknown) {
+  if (from === undefined && to === undefined) return undefined;
+  const start = activityDay(from, "start");
+  const end = activityDay(to, "end");
+  if (start === null || end === null || start > end) {
+    throw new ApiError(400, "Provide a start date and an end date on or after it.");
+  }
+  return {
+    from: from as string,
+    to: to as string,
+    start: new Date(start).toISOString(),
+    endExclusive: new Date(end + 86_400_000).toISOString(),
+  };
+}
+
+type DateRange = NonNullable<ReturnType<typeof requestedDateRange>>;
 
 export function operationsRouter(db: Store, loyverse = createLoyverseClient({
   token: process.env.LOYVERSE_ACCESS_TOKEN, mapping: process.env.LOYVERSE_STORE_MAP,
@@ -144,9 +162,9 @@ export function operationsRouter(db: Store, loyverse = createLoyverseClient({
     next();
   });
 
-  function list(branch: string, select: string, order: string, column = "branch_id") {
+  function list(branch: string, select: string, order: string, column = "branch_id", values: SQLInputValue[] = []) {
     const where = branchWhere(branch, column);
-    return db.prepare(`${select} WHERE ${where.sql} ${order}`).all(...where.values);
+    return db.prepare(`${select} WHERE ${where.sql} ${order}`).all(...where.values, ...values);
   }
 
   const orderFields = `orders.id, supplier, item, orders.branch_id AS "branchId",
@@ -161,14 +179,22 @@ export function operationsRouter(db: Store, loyverse = createLoyverseClient({
     "AND i.is_ingredient = 1 GROUP BY i.id ORDER BY i.id", "i.branch_id");
   const orderQuery = `SELECT ${orderFields} FROM orders JOIN items i ON i.id = orders.item`;
   const orders = (branch: string) => list(branch, orderQuery, "ORDER BY orders.id DESC", "orders.branch_id");
-  const movements = (branch: string, page?: number) => list(branch, `SELECT id, item, branch_id AS "branchId",
+  const movements = (branch: string, page?: number, range?: DateRange) => list(branch, `SELECT id, item, branch_id AS "branchId",
     CAST(quantity / 1000000.0 AS DOUBLE PRECISION) AS quantity, reason, time,
     pos_receipt AS "posReceipt", pos_line AS "posLine", pos_product AS "posProduct",
     CASE WHEN pos_receipt IS NOT NULL THEN CASE WHEN quantity < 0 THEN 'POS Sale Deduction' ELSE 'POS Sale Reversal' END END AS "posType" FROM movements`,
-    "AND EXISTS (SELECT 1 FROM items WHERE id = movements.item AND is_ingredient = 1) ORDER BY time DESC, id DESC" +
-      (page === undefined ? "" : ` LIMIT 51 OFFSET ${(page - 1) * 50}`));
+    "AND EXISTS (SELECT 1 FROM items WHERE id = movements.item AND is_ingredient = 1)" +
+      (range ? " AND time >= ? AND time < ?" : "") + " ORDER BY time DESC, id DESC" +
+      (page === undefined ? "" : ` LIMIT 51 OFFSET ${(page - 1) * 50}`),
+    "branch_id", range ? [range.start, range.endExclusive] : []);
   const shiftFields = `id, staff, day, start, "end", branch_id AS "branchId"`;
+<<<<<<< HEAD
   const shifts = (branch: string) => list(branch, `SELECT ${shiftFields} FROM shifts`, "ORDER BY day, start, staff, id");
+=======
+  const shifts = (branch: string, range?: DateRange) => list(branch, `SELECT ${shiftFields} FROM shifts`,
+    (range ? "AND day BETWEEN ? AND ? " : "") + "ORDER BY day, start, staff, id",
+    "branch_id", range ? [range.from, range.to] : []);
+>>>>>>> 3906762 (schedule trackers implemented)
   const staff = ({ id, isAdmin }: Pick<BranchScope, "id" | "isAdmin">) => list(id, `SELECT id, name, role, branch_id AS "branchId",
     branch_id AS team${isAdmin ? ", CAST(salary / 100.0 AS DOUBLE PRECISION) AS salary" : ""} FROM staff`, "ORDER BY LOWER(name), id");
   const logFields = `activity.id, title, detail, time, actor, activity.branch_id AS "branchId", b.name AS "branchName"`;
@@ -185,17 +211,27 @@ export function operationsRouter(db: Store, loyverse = createLoyverseClient({
     return required(branch, "SELECT id, name, unit FROM items WHERE id = ? AND is_ingredient = 1", key, "Ingredient");
   }
 
-  async function workspace({ id: branch, isAdmin }: BranchScope, view = "full", page = 1) {
+  async function workspace({ id: branch, isAdmin }: BranchScope, view = "full", page = 1, range?: DateRange) {
     const where = activityWhere(branch);
     const full = view === "full";
-    const history = full || view === "movements" ? await movements(branch, full ? undefined : page) : [];
+    const schedule = view === "schedule";
+    const closureScope = branchWhere(branch);
+    const history = full || view === "movements" ? await movements(branch, full ? undefined : page, range) : [];
     return {
-      items: full || view !== "team" ? await items(branch) : [],
+      items: full || (view !== "team" && !schedule) ? await items(branch) : [],
       orders: full || view === "purchasing" || view === "costing" ? await orders(branch) : [],
       movements: full ? history : history.slice(0, 50),
       moreMovements: !full && history.length > 50,
+<<<<<<< HEAD
       shifts: full || view === "team" ? await shifts(branch) : [],
       staff: full || view === "team" ? await staff({ id: branch, isAdmin }) : [],
+=======
+      shifts: full || view === "team" || schedule ? await shifts(branch, range) : [],
+      staff: full || view === "team" || schedule ? await staff({ id: branch, isAdmin }) : [],
+      closures: schedule && range ? await db.prepare(`SELECT branch_id AS "branchId", day, reason FROM schedule_closures
+        WHERE ${closureScope.sql} AND day BETWEEN ? AND ? ORDER BY day, branch_id`)
+        .all(...closureScope.values, range.from, range.to) : undefined,
+>>>>>>> 3906762 (schedule trackers implemented)
       logs: full && isAdmin ? await db.prepare(`SELECT ${logFields} FROM activity JOIN branches b ON b.id = activity.branch_id
         WHERE ${where.sql} ORDER BY time DESC, activity.id DESC LIMIT 4`).all(...where.values) : [],
     };
@@ -264,8 +300,7 @@ export function operationsRouter(db: Store, loyverse = createLoyverseClient({
     };
   }
 
-  async function shiftInput(req: Request, shiftId: string, branch: string): Promise<Shift> {
-    const body = requestBody(req);
+  async function shiftInput(body: Record<string, unknown>, shiftId: string, branch: string): Promise<Shift> {
     const staff = id(body.staff);
     await required(branch, "SELECT id FROM staff WHERE id = ?", staff, "Team member");
     const day = text(body.day, "Date", 10);
@@ -279,6 +314,9 @@ export function operationsRouter(db: Store, loyverse = createLoyverseClient({
     if (!time.test(start) || !time.test(end) || end <= start) {
       throw new ApiError(400, "Enter valid times with the end time after the start time.");
     }
+    if (await db.prepare("SELECT 1 FROM schedule_closures WHERE branch_id = ? AND day = ?").get(branch, day)) {
+      throw new ApiError(409, "This store is closed on that date.");
+    }
     const overlapping = await db.prepare("SELECT 1 FROM shifts WHERE staff = ? AND day = ? AND start < ? AND \"end\" > ? AND id <> ? AND branch_id = ?")
       .get(staff, day, end, start, shiftId, branch);
     if (overlapping) throw new ApiError(409, "This person already has an overlapping shift.");
@@ -287,12 +325,15 @@ export function operationsRouter(db: Store, loyverse = createLoyverseClient({
 
   router.get("/workspace", async (req, res) => {
     const view = req.query.view ?? "full";
-    if (typeof view !== "string" || !["full", "team", "stock", "purchasing", "costing", "movements"].includes(view)) throw new ApiError(400, "Unknown workspace view.");
+    if (typeof view !== "string" || !["full", "team", "schedule", "stock", "purchasing", "costing", "movements"].includes(view)) throw new ApiError(400, "Unknown workspace view.");
     const page = id(req.query.page ?? 1);
-    res.json(await db.transaction(() => workspace(scope(res), view, page), "read"));
+    const range = requestedDateRange(req.query.from, req.query.to);
+    res.json(await db.transaction(() => workspace(scope(res), view, page, range), "read"));
   });
   router.get("/overview", async (req, res) => {
-    if (activityDay(req.query.day, "roster") === null) throw new ApiError(400, "Roster date required.");
+    const range = requestedDateRange(req.query.from, req.query.to);
+    const rosterRange = range ?? requestedDateRange(req.query.day, req.query.day);
+    if (!rosterRange) throw new ApiError(400, "Roster date required.");
     const current = scope(res);
     const stock = branchWhere(current.id, "i.branch_id");
     const purchase = branchWhere(current.id);
@@ -305,10 +346,11 @@ export function operationsRouter(db: Store, loyverse = createLoyverseClient({
         FROM (SELECT i.id, i.minimum, COALESCE(SUM(m.quantity), 0) AS balance FROM items i
           LEFT JOIN movements m ON m.item = i.id AND m.branch_id = i.branch_id
           WHERE i.is_ingredient = 1 AND ${stock.sql} GROUP BY i.id, i.minimum) balances`).get(...purchase.values, ...stock.values);
-      const shifts = await db.prepare(`SELECT s.id, s.start, s."end", s.branch_id AS "branchId", p.name, p.role
-        FROM shifts s JOIN staff p ON p.id = s.staff WHERE s.day = ? AND ${roster.sql} ORDER BY s.start, s.staff, s.id`).all(String(req.query.day), ...roster.values);
+      const shifts = await db.prepare(`SELECT s.id, s.day, s.start, s."end", s.branch_id AS "branchId", p.name, p.role
+        FROM shifts s JOIN staff p ON p.id = s.staff WHERE s.day BETWEEN ? AND ? AND ${roster.sql} ORDER BY s.day, s.start, s.staff, s.id`).all(rosterRange.from, rosterRange.to, ...roster.values);
       const logs = current.isAdmin ? await db.prepare(`SELECT ${logFields} FROM activity JOIN branches b ON b.id = activity.branch_id
-        WHERE ${log.sql} ORDER BY time DESC, activity.id DESC LIMIT 4`).all(...log.values) : [];
+        WHERE ${log.sql}${range ? " AND time >= ? AND time < ?" : ""} ORDER BY time DESC, activity.id DESC LIMIT 4`)
+        .all(...log.values, ...(range ? [range.start, range.endExclusive] : [])) : [];
       return { ingredients: Number(counts?.ingredients), low: Number(counts?.low), pending: Number(counts?.pending), shifts, logs };
     }, "read"));
   });
@@ -334,7 +376,20 @@ export function operationsRouter(db: Store, loyverse = createLoyverseClient({
     res.json(await db.prepare(`SELECT id, day, start, "end" FROM shifts
       WHERE staff = ? AND branch_id = ? ORDER BY day, start`).all(staffId, scope(res).id));
   });
+<<<<<<< HEAD
 
+=======
+  router.post("/attendance/preview", (req, res) => {
+    requireAdmin(scope(res).isAdmin);
+    const csv = text(requestBody(req).csv, "Attendance CSV", 16000);
+    try {
+      res.json(previewAttendanceCsv(csv));
+    } catch (error) {
+      if (error instanceof AttendanceCsvError) throw new ApiError(400, error.message);
+      throw error;
+    }
+  });
+>>>>>>> 3906762 (schedule trackers implemented)
   router.get("/sales", async (req, res) => {
     const period = salesPeriod(req.query.from, req.query.to);
     res.json(await loyverse.sales(scope(res).branches, period));
@@ -378,9 +433,16 @@ export function operationsRouter(db: Store, loyverse = createLoyverseClient({
     res.json(result);
   });
 
-  async function report(res: Response) {
+  async function report(res: Response, range?: DateRange) {
     const { id: branch, branches } = scope(res);
     const where = branchWhere(branch);
+    // Order creation and its audit event are written in the same transaction.
+    const createdInRange = range ? `AND EXISTS (
+      SELECT 1 FROM activity a
+      WHERE a.branch_id = orders.branch_id AND a.title = 'Purchase order created'
+        AND a.time >= ? AND a.time < ?
+        AND a.detail LIKE 'PO-' || CAST(orders.id AS TEXT) || ' %'
+    )` : "";
     const rows = await db.prepare(`
       SELECT branch_id AS "branchId", COUNT(*) AS orders,
         SUM(CASE WHEN status = 'Pending approval' THEN 1 ELSE 0 END) AS pending,
@@ -388,17 +450,19 @@ export function operationsRouter(db: Store, loyverse = createLoyverseClient({
         SUM(CASE WHEN status = 'Received' THEN 1 ELSE 0 END) AS received,
         SUM(CASE WHEN unit_cost IS NULL THEN 1 ELSE 0 END) AS unpriced,
         SUM(ROUND(CAST(quantity AS BIGINT) * unit_cost / 100.0)) AS "knownCost"
-      FROM orders WHERE ${where.sql} GROUP BY branch_id
-    `).all(...where.values);
+      FROM orders WHERE ${where.sql} ${createdInRange} GROUP BY branch_id
+    `).all(...where.values, ...(range ? [range.start, range.endExclusive] : []));
     return orderReport(branch, branches, rows);
   }
 
-  router.get("/reports", async (_req, res) => res.json(await report(res)));
+  router.get("/reports", async (req, res) => res.json(await report(res, requestedDateRange(req.query.from, req.query.to))));
   router.get("/reports/export/:format", async (req, res) => {
     const format = req.params.format;
     if (format !== "csv" && format !== "xlsx" && format !== "pdf") throw new ApiError(404, "Unknown export format.");
-    const result = await reportExport(format, await report(res));
-    res.attachment(`495-kitchen-${scope(res).id}-orders.${format}`).type(result.contentType).send(result.content);
+    const range = requestedDateRange(req.query.from, req.query.to);
+    const result = await reportExport(format, await report(res, range), range);
+    const suffix = range ? `-${range.from}-${range.to}` : "";
+    res.attachment(`495-kitchen-${scope(res).id}-orders${suffix}.${format}`).type(result.contentType).send(result.content);
   });
 
   router.post("/inventory/items", (req, res) => write(res, async branch => {
@@ -523,20 +587,71 @@ export function operationsRouter(db: Store, loyverse = createLoyverseClient({
   router.post("/shifts", (req, res) => write(res, async branch => {
     requireAdmin(scope(res).isAdmin);
     const shiftId = randomUUID();
-    const { staff, day, start, end } = await shiftInput(req, shiftId, branch);
+    const { staff, day, start, end } = await shiftInput(requestBody(req), shiftId, branch);
     await db.prepare(`INSERT INTO shifts (id, staff, day, start, "end", branch_id) VALUES (?, ?, ?, ?, ?, ?)`).run(shiftId, staff, day, start, end, branch);
     const member = await required(branch, "SELECT name FROM staff WHERE id = ?", staff, "Team member");
     return ["Shift added", `${member.name} · ${day} · ${start}–${end}`];
   }, 201));
 
+  router.post("/schedule-copy", (req, res) => write(res, async branch => {
+    requireAdmin(scope(res).isAdmin);
+    const body = requestBody(req);
+    const source = activityDay(body.source, "source");
+    const target = activityDay(body.target, "destination");
+    if (source === null || target === null || (body.days !== 1 && body.days !== 7)) {
+      throw new ApiError(400, "Choose source and destination dates and a day or week to copy.");
+    }
+    const dayMs = 86_400_000;
+    const duration = body.days * dayMs;
+    if (Math.abs(source - target) < duration) throw new ApiError(400, "The source and destination periods overlap.");
+    const dateKey = (time: number) => new Date(time + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    const sourceShifts = await db.prepare(`SELECT staff, day, start, "end" FROM shifts
+      WHERE branch_id = ? AND day BETWEEN ? AND ? ORDER BY day, start, id`)
+      .all(branch, dateKey(source), dateKey(source + duration - dayMs));
+    if (!sourceShifts.length) throw new ApiError(409, "There are no source shifts to copy.");
+    const insert = db.prepare(`INSERT INTO shifts (id, staff, day, start, "end", branch_id) VALUES (?, ?, ?, ?, ?, ?)`);
+    for (const row of sourceShifts) {
+      const shiftId = randomUUID();
+      const shiftDay = activityDay(row.day, "shift")!;
+      const { staff, day, start, end } = await shiftInput({ ...row, day: dateKey(shiftDay + target - source) }, shiftId, branch);
+      await insert.run(shiftId, staff, day, start, end, branch);
+    }
+    return ["Shifts copied", `${sourceShifts.length} shifts · ${dateKey(source)} → ${dateKey(target)}`];
+  }, 201));
+
+  router.post("/schedule-closures", (req, res) => write(res, async branch => {
+    requireAdmin(scope(res).isAdmin);
+    const body = requestBody(req);
+    const day = text(body.day, "Closure date", 10);
+    if (activityDay(day, "closure") === null) throw new ApiError(400, "Closure date required.");
+    const reason = text(body.reason, "Closure reason", 160);
+    if (await db.prepare("SELECT 1 FROM shifts WHERE branch_id = ? AND day = ?").get(branch, day)) {
+      throw new ApiError(409, "Move or remove the scheduled shifts before closing this store date.");
+    }
+    const result = await db.prepare(`INSERT INTO schedule_closures (branch_id, day, reason)
+      VALUES (?, ?, ?) ON CONFLICT(branch_id, day) DO NOTHING`).run(branch, day, reason);
+    if (!result.changes) throw new ApiError(409, "This store date is already closed.");
+    return ["Store date closed", `${day} · ${reason}`];
+  }, 201));
+
+  router.delete("/schedule-closures/:day", (req, res) => write(res, async branch => {
+    requireAdmin(scope(res).isAdmin);
+    const day = text(req.params.day, "Closure date", 10);
+    if (activityDay(day, "closure") === null) throw new ApiError(400, "Closure date required.");
+    const result = await db.prepare("DELETE FROM schedule_closures WHERE branch_id = ? AND day = ?").run(branch, day);
+    if (!result.changes) throw new ApiError(404, "Store closure not found.");
+    return ["Store date reopened", day];
+  }));
+
   router.patch("/shifts/:id", (req, res) => write(res, async branch => {
     requireAdmin(scope(res).isAdmin);
     const shiftId = req.params.id;
-    await required(branch, "SELECT id FROM shifts WHERE id = ?", shiftId, "Shift");
-    const { staff, day, start, end } = await shiftInput(req, shiftId, branch);
+    const previous = await required(branch, `SELECT staff, day, start, "end" FROM shifts WHERE id = ?`, shiftId, "Shift");
+    const { staff, day, start, end } = await shiftInput(requestBody(req), shiftId, branch);
     await db.prepare("UPDATE shifts SET staff = ?, day = ?, start = ?, \"end\" = ? WHERE id = ? AND branch_id = ?").run(staff, day, start, end, shiftId, branch);
     const member = await required(branch, "SELECT name FROM staff WHERE id = ?", staff, "Team member");
-    return ["Shift updated", `${member.name} · ${day} · ${start}–${end}`];
+    const oldMember = previous.staff === staff ? member : await required(branch, "SELECT name FROM staff WHERE id = ?", previous.staff, "Team member");
+    return ["Shift updated", `${oldMember.name} · ${previous.day} · ${previous.start}–${previous.end} → ${member.name} · ${day} · ${start}–${end}`];
   }));
 
   router.delete("/shifts/:id", (req, res) => write(res, async branch => {

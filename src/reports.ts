@@ -58,13 +58,14 @@ function csvCell(value: string | number) {
   return '"' + safe.replaceAll('"', '""') + '"';
 }
 
-export function reportExport(format: ReportFormat, report: Report) {
+export function reportExport(format: ReportFormat, report: Report, range?: { from: string; to: string }) {
+  const rows = [reportRow(`${report.scope} Total`, report.totals), ...report.rows.map(row => reportRow(row.name, row))];
   return tableExport(format, {
     title: "Purchase Orders",
-    scope: report.scope,
-    headings: ["Branch", "Orders", "Pending", "Approved", "Received", "Unpriced", "Known Purchase Value (PHP)"],
-    rows: [reportRow(`${report.scope} Total`, report.totals), ...report.rows.map(row => reportRow(row.name, row))],
-    widths: [36, 12, 12, 12, 12, 12, 30],
+    scope: range ? `${report.scope} | ${range.from} to ${range.to}` : report.scope,
+    headings: ["Branch", "Orders", "Pending", "Approved", "Received", "Unpriced", "Known Purchase Value (PHP)", ...(range ? ["From", "To"] : [])],
+    rows: range ? rows.map(row => [...row, range.from, range.to]) : rows,
+    widths: [36, 12, 12, 12, 12, 12, 30, ...(range ? [14, 14] : [])],
     currencyColumns: [6],
   });
 }
