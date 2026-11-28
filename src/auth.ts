@@ -65,9 +65,8 @@ export function authentication(db: Store, origin: URL) {
     const username = await db.sessions.find(tokenHash, Date.now());
     if (!username) return null;
     const account = await db.prepare("SELECT staff_id, must_change_password FROM accounts WHERE username = ?").get(username);
-    if (!account) return null;
-    return { username, csrfToken: csrfFor(token), tokenHash, staffId: account.staff_id,
-      mustChangePassword: account.must_change_password === 1 };
+    if (!account || account.must_change_password === 1) return null;
+    return { username, csrfToken: csrfFor(token), tokenHash, staffId: account.staff_id };
   }
 
   const requireSession: RequestHandler = async (req, res, next) => {
@@ -89,12 +88,12 @@ export function authentication(db: Store, origin: URL) {
   };
 
   router.get("/session", requireSession, async (req, res) => {
-    const { username, csrfToken, mustChangePassword, staffId } = res.locals.session;
+    const { username, csrfToken, staffId } = res.locals.session;
     const access = req.query.include === "branches" ? await branchAccess(db, username) : undefined;
-    res.json({ username, csrfToken, access, staffAccount: staffId != null || undefined, mustChangePassword: mustChangePassword || undefined });
+    res.json({ username, csrfToken, access, staffAccount: staffId != null || undefined });
   });
 
-  router.post("/login", json({ limit: "4kb" }), async (req, res) => {
+  router.post(["/login", "/activate-staff"], json({ limit: "16kb" }), async (req, res) => {
     if (await session(req)) {
       res.status(409).json({ error: "Sign out before signing in again in this browser." });
       return;
@@ -131,6 +130,42 @@ export function authentication(db: Store, origin: URL) {
       return;
     }
 
+    const account = await db.prepare("SELECT staff_id, must_change_password FROM accounts WHERE id = ?").get(record.id);
+    if (req.path === "/activate-staff") {
+      if (!account || account.staff_id == null || account.must_change_password !== 1) {
+        res.status(409).json({ error: "This account is already active or cannot be activated here." });
+        return;
+      }
+      const replacement = req.body?.newPassword;
+      if (typeof replacement !== "string" || replacement.length < 12 || Buffer.byteLength(replacement) > 1024) {
+        res.status(400).json({ error: "Use a new password of at least 12 characters and at most 1024 bytes." });
+        return;
+      }
+      if (password === replacement) {
+        res.status(400).json({ error: "Choose a password different from your temporary password." });
+        return;
+      }
+      const salt = randomBytes(16).toString("hex");
+      const hash = (await passwordHash(replacement, salt)).toString("hex");
+      const updated = await db.transaction(async () => {
+        const result = await db.prepare(`UPDATE accounts SET salt = ?, password_hash = ?, must_change_password = 0
+          WHERE id = ? AND staff_id IS NOT NULL AND must_change_password = 1 AND password_hash = ?`)
+          .run(salt, hash, record.id, record.passwordHash);
+        if (!result.changes) return false;
+        await db.sessions.removeForAccount(record.id);
+        return true;
+      });
+      if (!updated) {
+        res.status(409).json({ error: "The account changed. Sign in with your new password or contact an admin." });
+        return;
+      }
+      res.json({ ok: true });
+      return;
+    }
+    if (!account || account.must_change_password === 1) {
+      res.status(403).json({ error: "Set a new staff password before signing in." });
+      return;
+    }
     const token = randomBytes(32).toString("hex");
     const created = await db.transaction(async () => {
       if (await session(req)) return false;
@@ -145,43 +180,7 @@ export function authentication(db: Store, origin: URL) {
     }
     res.cookie(cookie, token, { ...cookieOptions, maxAge: sessionDuration });
     const access = req.query.include === "branches" ? await branchAccess(db, username) : undefined;
-    const account = await db.prepare("SELECT staff_id, must_change_password FROM accounts WHERE username = ?").get(username);
-    res.json({ username, csrfToken: csrfFor(token), access, staffAccount: account?.staff_id != null || undefined,
-      mustChangePassword: account?.must_change_password === 1 || undefined });
-  });
-
-  router.post("/change-password", requireSession, json({ limit: "4kb" }), async (req, res) => {
-    const { username, tokenHash, mustChangePassword } = res.locals.session;
-    if (!mustChangePassword) {
-      res.status(409).json({ error: "This account does not require a first-login password change." });
-      return;
-    }
-    const password = req.body?.password;
-    if (typeof password !== "string" || password.length < 12 || Buffer.byteLength(password) > 1024) {
-      res.status(400).json({ error: "Use a password of at least 12 characters and at most 1024 bytes." });
-      return;
-    }
-    const existing = await db.accounts.find(username);
-    if (!existing || (await passwordHash(password, existing.salt)).toString("hex") === existing.passwordHash) {
-      res.status(400).json({ error: "Choose a password different from your temporary password." });
-      return;
-    }
-    const salt = randomBytes(16).toString("hex");
-    const hash = (await passwordHash(password, salt)).toString("hex");
-    const updated = await db.transaction(async () => {
-      if (!await db.sessions.find(tokenHash, Date.now())) return false;
-      const changed = await db.prepare(`UPDATE accounts SET salt = ?, password_hash = ?, must_change_password = 0
-        WHERE username = ? AND must_change_password = 1 AND password_hash = ?`).run(salt, hash, username, existing.passwordHash);
-      if (!changed.changes) return false;
-      await db.sessions.remove(tokenHash);
-      return true;
-    });
-    if (!updated) {
-      res.status(409).json({ error: "The session changed. Sign in again." });
-      return;
-    }
-    res.clearCookie(cookie, cookieOptions);
-    res.json({ ok: true });
+    res.json({ username, csrfToken: csrfFor(token), access, staffAccount: account.staff_id != null || undefined });
   });
 
   router.post("/logout", requireSession, async (_req, res) => {

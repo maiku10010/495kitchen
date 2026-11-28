@@ -132,6 +132,10 @@ export async function openStore() {
   };
 
   const sessions = {
+    async removeForAccount(accountId: number) {
+      if (prisma) await client().session.deleteMany({ where: { accountId } });
+      else await prepare("DELETE FROM sessions WHERE account_id = ?").run(accountId);
+    },
     async find(tokenHash: string, now: number) {
       if (prisma) {
         const row = await client().session.findFirst({

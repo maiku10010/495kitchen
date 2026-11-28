@@ -25,11 +25,7 @@ app.get("/api/health", (_req, res) => {
 
 app.use("/api/auth", auth.router);
 app.use("/api", auth.requireSession, (req, res, next) => {
-  const { mustChangePassword, staffId } = res.locals.session;
-  if (mustChangePassword) {
-    res.status(403).json({ error: "Change your temporary password before using the app." });
-    return;
-  }
+  const { staffId } = res.locals.session;
   const read = req.method === "GET" || req.method === "HEAD";
   if (staffId != null && !(read && ["/branches", "/staff-schedule", "/inventory/items"].includes(req.path)) &&
       !(req.method === "POST" && req.path === "/inventory/movements")) {
