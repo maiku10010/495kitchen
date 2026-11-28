@@ -23,8 +23,7 @@ export async function openStore() {
     }
   }
   const useBundledCa = process.env.VERCEL === "1" &&
-    connection?.hostname.endsWith(".pooler.supabase.com") &&
-    connection.username.endsWith(".ygdyanogjkrnlheasvsd");
+    connection?.hostname.endsWith(".pooler.supabase.com");
   if (connection && useBundledCa) {
     // pg reads sslrootcert as a filesystem path. A local path cannot travel with the URL.
     connection.searchParams.delete("sslrootcert");

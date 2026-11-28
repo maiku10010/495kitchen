@@ -2,6 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Store } from "./store.js";
 import { json, Router, type Request, type RequestHandler } from "express";
 import { passwordHash, usernameInput } from "./credentials.js";
+import { branchAccess } from "./branches.js";
 
 const sessionDuration = 8 * 60 * 60 * 1000;
 const tokenPattern = /^[a-f0-9]{64}$/;
@@ -83,9 +84,10 @@ export function authentication(db: Store, origin: URL) {
     next();
   };
 
-  router.get("/session", requireSession, (_req, res) => {
+  router.get("/session", requireSession, async (req, res) => {
     const { username, csrfToken } = res.locals.session;
-    res.json({ username, csrfToken });
+    const access = req.query.include === "branches" ? await branchAccess(db, username) : undefined;
+    res.json({ username, csrfToken, access });
   });
 
   router.post("/login", json({ limit: "4kb" }), async (req, res) => {
@@ -136,7 +138,8 @@ export function authentication(db: Store, origin: URL) {
       return;
     }
     res.cookie(cookie, token, { ...cookieOptions, maxAge: sessionDuration });
-    res.json({ username, csrfToken: csrfFor(token) });
+    const access = req.query.include === "branches" ? await branchAccess(db, username) : undefined;
+    res.json({ username, csrfToken: csrfFor(token), access });
   });
 
   router.post("/logout", requireSession, async (_req, res) => {

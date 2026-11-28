@@ -163,6 +163,14 @@ test("API access, browser sessions, and branch isolation", async () => {
     assert.match(first.cookie, /^kitchen_session=[a-f0-9]{64}$/);
     assert.doesNotMatch(first.cookieHeader, /; Secure/);
     const initial = await call("/workspace", 200, { session: first });
+    const overview = await call("/overview?branchId=main&day=2026-11-28", 200, { session: first });
+    assert.equal(overview.body.ingredients, initial.body.items.length);
+    assert.equal(overview.body.low, initial.body.items.filter(item => item.onHand < item.minimum).length);
+    assert.equal(overview.body.pending, initial.body.orders.filter(order => order.status === "Pending approval").length);
+    assert.deepEqual(overview.body.shifts, []);
+    const inventory = await call("/workspace?view=stock&branchId=main", 200, { session: first });
+    assert.deepEqual(inventory.body.items, initial.body.items);
+    assert.deepEqual(inventory.body.staff, []);
     assert.equal(initial.body.items[0].name, "Existing record");
     const existingStaff = initial.body.staff[0];
     assert.deepEqual(existingStaff, { id: 1, name: "Existing staff", role: "Cook", salary: null, team: "main", branchId: "main" });

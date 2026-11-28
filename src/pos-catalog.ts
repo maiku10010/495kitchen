@@ -242,14 +242,16 @@ export function createPosCatalog(db: Store, client: LoyverseClient) {
       if (!await db.prepare("SELECT 1 FROM pos_product_branches WHERE product_id = ? AND branch_id = ?").get(id, branch)) {
         throw new PosError(404, "Product does not belong to this branch.");
       }
-      for (const line of valid) {
-        if (!await db.prepare("SELECT 1 FROM items WHERE id = ? AND branch_id = ? AND is_ingredient = 1").get(line.ingredientId, branch)) {
-          throw new PosError(400, "Choose active ingredients from the selected branch.");
-        }
+      const ids = valid.map(line => line.ingredientId);
+      const present = await db.prepare(`SELECT COUNT(*) AS total FROM items WHERE branch_id = ?
+        AND is_ingredient = 1 AND id IN (${ids.map(() => "?").join(", ")})`).get(branch, ...ids);
+      if (Number(present?.total) !== ids.length) {
+        throw new PosError(400, "Choose active ingredients from the selected branch.");
       }
       await db.prepare("DELETE FROM product_recipes WHERE product_id = ? AND branch_id = ?").run(id, branch);
-      for (const line of valid) await db.prepare("INSERT INTO product_recipes (product_id, branch_id, ingredient_id, quantity) VALUES (?, ?, ?, ?)")
-        .run(id, branch, line.ingredientId, line.quantity);
+      await db.prepare(`INSERT INTO product_recipes (product_id, branch_id, ingredient_id, quantity)
+        VALUES ${valid.map(() => "(?, ?, ?, ?)").join(", ")}`)
+        .run(...valid.flatMap(line => [id, branch, line.ingredientId, line.quantity]));
     });
     return recipe(id, branch);
   }

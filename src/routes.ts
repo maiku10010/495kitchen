@@ -140,31 +140,33 @@ export function operationsRouter(db: Store, loyverse = createLoyverseClient({
     }
     if (writeRequest && branch === "all") throw new ApiError(400, "Select a specific branch to make changes.");
     res.locals.branchScope = { id: branch, branches, accessibleBranches: access.branches, isAdmin: access.canViewAll } satisfies BranchScope;
+    res.locals.ackOnly = req.query.response === "ack";
     next();
   });
 
-  function list(branch: string, select: string, order: string) {
-    const where = branchWhere(branch);
+  function list(branch: string, select: string, order: string, column = "branch_id") {
+    const where = branchWhere(branch, column);
     return db.prepare(`${select} WHERE ${where.sql} ${order}`).all(...where.values);
   }
 
-  const orderFields = `id, supplier, item, branch_id AS "branchId",
-    (SELECT name FROM items WHERE id = orders.item) AS "ingredientName",
-    (SELECT unit FROM items WHERE id = orders.item) AS unit,
-    (SELECT is_ingredient FROM items WHERE id = orders.item) AS "isIngredient",
+  const orderFields = `orders.id, supplier, item, orders.branch_id AS "branchId",
+    i.name AS "ingredientName", i.unit, i.is_ingredient AS "isIngredient",
     CAST(quantity / 100.0 AS DOUBLE PRECISION) AS quantity, CAST(received / 100.0 AS DOUBLE PRECISION) AS received,
     CAST(unit_cost / 100.0 AS DOUBLE PRECISION) AS "unitCost", CAST(ROUND(CAST(quantity AS BIGINT) * unit_cost / 10000.0, 2) AS DOUBLE PRECISION) AS total, status`;
   const items = (branch: string) => list(branch, `
-    SELECT id, name, category, unit, branch_id AS "branchId",
+    SELECT i.id, i.name, i.category, i.unit, i.branch_id AS "branchId",
       CAST(minimum / 100.0 AS DOUBLE PRECISION) AS minimum, CAST(cost / 100.0 AS DOUBLE PRECISION) AS cost,
-      CAST(COALESCE((SELECT SUM(quantity) FROM movements WHERE item = items.id AND branch_id = items.branch_id), 0) / 1000000.0 AS DOUBLE PRECISION) AS "onHand"
-    FROM items`, "AND is_ingredient = 1 ORDER BY id");
-  const orders = (branch: string) => list(branch, `SELECT ${orderFields} FROM orders`, "ORDER BY id DESC");
-  const movements = (branch: string) => list(branch, `SELECT id, item, branch_id AS "branchId",
+      CAST(COALESCE(SUM(m.quantity), 0) / 1000000.0 AS DOUBLE PRECISION) AS "onHand"
+    FROM items i LEFT JOIN movements m ON m.branch_id = i.branch_id AND m.item = i.id`,
+    "AND i.is_ingredient = 1 GROUP BY i.id ORDER BY i.id", "i.branch_id");
+  const orderQuery = `SELECT ${orderFields} FROM orders JOIN items i ON i.id = orders.item`;
+  const orders = (branch: string) => list(branch, orderQuery, "ORDER BY orders.id DESC", "orders.branch_id");
+  const movements = (branch: string, page?: number) => list(branch, `SELECT id, item, branch_id AS "branchId",
     CAST(quantity / 1000000.0 AS DOUBLE PRECISION) AS quantity, reason, time,
     pos_receipt AS "posReceipt", pos_line AS "posLine", pos_product AS "posProduct",
     CASE WHEN pos_receipt IS NOT NULL THEN CASE WHEN quantity < 0 THEN 'POS Sale Deduction' ELSE 'POS Sale Reversal' END END AS "posType" FROM movements`,
-    "AND EXISTS (SELECT 1 FROM items WHERE id = movements.item AND is_ingredient = 1) ORDER BY time DESC, id DESC");
+    "AND EXISTS (SELECT 1 FROM items WHERE id = movements.item AND is_ingredient = 1) ORDER BY time DESC, id DESC" +
+      (page === undefined ? "" : ` LIMIT 51 OFFSET ${(page - 1) * 50}`));
   const shiftFields = `id, staff, day, start, "end", branch_id AS "branchId"`;
   const shifts = (branch: string) => list(branch, `SELECT ${shiftFields} FROM shifts`, "ORDER BY day, start, staff, id");
   const staff = (branch: string) => list(branch, `SELECT id, name, role, branch_id AS "branchId",
@@ -183,12 +185,18 @@ export function operationsRouter(db: Store, loyverse = createLoyverseClient({
     return required(branch, "SELECT id, name, unit FROM items WHERE id = ? AND is_ingredient = 1", key, "Ingredient");
   }
 
-  async function workspace({ id: branch, isAdmin }: BranchScope) {
+  async function workspace({ id: branch, isAdmin }: BranchScope, view = "full", page = 1) {
     const where = activityWhere(branch);
+    const full = view === "full";
+    const history = full || view === "movements" ? await movements(branch, full ? undefined : page) : [];
     return {
-      items: await items(branch), orders: await orders(branch), movements: await movements(branch),
-      shifts: await shifts(branch), staff: await staff(branch),
-      logs: isAdmin ? await db.prepare(`SELECT ${logFields} FROM activity JOIN branches b ON b.id = activity.branch_id
+      items: full || view !== "team" ? await items(branch) : [],
+      orders: full || view === "purchasing" || view === "costing" ? await orders(branch) : [],
+      movements: full ? history : history.slice(0, 50),
+      moreMovements: !full && history.length > 50,
+      shifts: full || view === "team" ? await shifts(branch) : [],
+      staff: full || view === "team" ? await staff(branch) : [],
+      logs: full && isAdmin ? await db.prepare(`SELECT ${logFields} FROM activity JOIN branches b ON b.id = activity.branch_id
         WHERE ${where.sql} ORDER BY time DESC, activity.id DESC LIMIT 4`).all(...where.values) : [],
     };
   }
@@ -199,7 +207,7 @@ export function operationsRouter(db: Store, loyverse = createLoyverseClient({
     const result = await db.transaction(async () => {
       const [title, detail] = await action(branch);
       await insertLog.run(randomUUID(), title, detail, new Date().toISOString(), branch, res.locals.session.username);
-      return { title, workspace: await workspace(current) };
+      return res.locals.ackOnly ? { title } : { title, workspace: await workspace(current) };
     });
     res.status(status).json(result);
   }
@@ -277,12 +285,38 @@ export function operationsRouter(db: Store, loyverse = createLoyverseClient({
     return { staff, day, start, end };
   }
 
-  router.get("/workspace", async (_req, res) => res.json(await db.transaction(() => workspace(scope(res)), "read")));
+  router.get("/workspace", async (req, res) => {
+    const view = req.query.view ?? "full";
+    if (typeof view !== "string" || !["full", "team", "stock", "purchasing", "costing", "movements"].includes(view)) throw new ApiError(400, "Unknown workspace view.");
+    const page = id(req.query.page ?? 1);
+    res.json(await db.transaction(() => workspace(scope(res), view, page), "read"));
+  });
+  router.get("/overview", async (req, res) => {
+    if (activityDay(req.query.day, "roster") === null) throw new ApiError(400, "Roster date required.");
+    const current = scope(res);
+    const stock = branchWhere(current.id, "i.branch_id");
+    const purchase = branchWhere(current.id);
+    const roster = branchWhere(current.id, "s.branch_id");
+    const log = activityWhere(current.id);
+    res.json(await db.transaction(async () => {
+      const counts = await db.prepare(`SELECT COUNT(*) AS ingredients,
+        COUNT(CASE WHEN balance < minimum * 10000.0 THEN 1 END) AS low,
+        (SELECT COUNT(*) FROM orders WHERE ${purchase.sql} AND status = 'Pending approval') AS pending
+        FROM (SELECT i.id, i.minimum, COALESCE(SUM(m.quantity), 0) AS balance FROM items i
+          LEFT JOIN movements m ON m.item = i.id AND m.branch_id = i.branch_id
+          WHERE i.is_ingredient = 1 AND ${stock.sql} GROUP BY i.id, i.minimum) balances`).get(...purchase.values, ...stock.values);
+      const shifts = await db.prepare(`SELECT s.id, s.start, s."end", s.branch_id AS "branchId", p.name, p.role
+        FROM shifts s JOIN staff p ON p.id = s.staff WHERE s.day = ? AND ${roster.sql} ORDER BY s.start, s.staff, s.id`).all(String(req.query.day), ...roster.values);
+      const logs = current.isAdmin ? await db.prepare(`SELECT ${logFields} FROM activity JOIN branches b ON b.id = activity.branch_id
+        WHERE ${log.sql} ORDER BY time DESC, activity.id DESC LIMIT 4`).all(...log.values) : [];
+      return { ingredients: Number(counts?.ingredients), low: Number(counts?.low), pending: Number(counts?.pending), shifts, logs };
+    }, "read"));
+  });
   router.get("/inventory/items", async (_req, res) => res.json(await items(scope(res).id)));
   router.get("/inventory/movements", async (_req, res) => res.json(await movements(scope(res).id)));
   router.get("/purchase-orders", async (_req, res) => res.json(await orders(scope(res).id)));
   router.get("/purchase-orders/:id", async (req, res) => {
-    res.json(await required(scope(res).id, `SELECT ${orderFields} FROM orders WHERE id = ?`, id(req.params.id), "Purchase order"));
+    res.json(await required(scope(res).id, `${orderQuery} WHERE orders.id = ?`, id(req.params.id), "Purchase order", "orders.branch_id"));
   });
   router.get("/shifts", async (_req, res) => res.json(await shifts(scope(res).id)));
   router.get("/shifts/:id", async (req, res) => {
