@@ -16,7 +16,7 @@ async function main() {
       WHERE a.id IS NULL AND s.branch_id = COALESCE(?, s.branch_id) ORDER BY s.id`).all(branch);
     const candidates: { employee: typeof staff[number]; username: string; password: string; salt: string; hash: string }[] = [];
     for (const employee of staff) {
-      const password = randomBytes(6).toString("base64url");
+      const password = randomBytes(24).toString("base64url");
       const salt = randomBytes(16).toString("hex");
       const hash = (await passwordHash(password, salt)).toString("hex");
       candidates.push({ employee, username: `staff-${employee.id}`, password, salt, hash });
