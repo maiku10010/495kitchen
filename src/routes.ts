@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { maskedPayroll, openStaffRecord, privateIdentifiers, sealStaffRecord, type StaffRecord } from "./staff-records.js";
 import { AttendanceCsvError, previewAttendanceCsv } from "./attendance-csv.js";
 import { branchAccess, validBranchId, type Branch } from "./branches.js";
 import { createLoyverseClient, LoyverseError, salesPeriod } from "./loyverse.js";
@@ -361,6 +362,71 @@ export function operationsRouter(db: Store, loyverse = createLoyverseClient({
     res.json(await required(scope(res).id, `SELECT ${shiftFields} FROM shifts WHERE id = ?`, req.params.id, "Shift"));
   });
   router.get("/staff", async (_req, res) => res.json(await staff(scope(res))));
+  async function readStaffRecord(staffId: number) {
+    const row = await db.prepare("SELECT payload FROM staff_payroll_records WHERE staff_id = ?").get(staffId);
+    return openStaffRecord(staffId, row?.payload);
+  }
+  const saveStaffRecord = db.prepare(`INSERT INTO staff_payroll_records (staff_id, payload) VALUES (?, ?)
+    ON CONFLICT(staff_id) DO UPDATE SET payload = excluded.payload`);
+  async function updateStaffRecord(res: Response, branch: string, staffId: number, title: string, update: (record: StaffRecord) => void) {
+    requireAdmin(scope(res).isAdmin);
+    await required(branch, "SELECT id FROM staff WHERE id = ?", staffId, "Team member");
+    const record = await readStaffRecord(staffId);
+    update(record);
+    await saveStaffRecord.run(staffId, sealStaffRecord(staffId, record));
+    return [title, `Staff record #${staffId}`] as [string, string];
+  }
+
+  router.get("/staff/:id/record", async (req, res) => {
+    const current = scope(res);
+    requireAdmin(current.isAdmin);
+    const staffId = id(req.params.id);
+    await required(current.id, "SELECT id FROM staff WHERE id = ?", staffId, "Team member");
+    const record = await readStaffRecord(staffId);
+    res.json({ payroll: maskedPayroll(record.payroll), feedback: [...record.feedback].reverse() });
+  });
+
+  router.patch("/staff/:id/payroll-record", (req, res) => write(res, branch =>
+    updateStaffRecord(res, branch, id(req.params.id), "Staff payroll details updated", record => {
+      const body = requestBody(req);
+      const limits = {
+        taxName: 150, rdo: 3, registeredAddress: 300, registeredZip: 12, homeAddress: 300, homeZip: 12,
+        foreignAddress: 300, birthDate: 10, contactNumber: 30, hireDate: 10, separationDate: 10,
+        separationReason: 160, minimumWageEarner: 3, insuranceProvider: 120,
+        tin: 20, sss: 20, philhealth: 20, pagibig: 20, insurancePolicy: 60,
+      };
+      const updates = { ...record.payroll };
+      for (const [field, value] of Object.entries(body)) {
+        if (!Object.hasOwn(limits, field)) throw new ApiError(400, "Unknown payroll record field.");
+        if (value === null || value === "") { delete updates[field]; continue; }
+        const entry = text(value, field, limits[field as keyof typeof limits]);
+        if (field.endsWith("Date")) activityDay(entry, field);
+        if (field === "rdo" && !/^\d{3}$/.test(entry)) throw new ApiError(400, "Enter a three-digit RDO code.");
+        if (field === "minimumWageEarner" && !["yes", "no"].includes(entry)) throw new ApiError(400, "Select the minimum wage earner status.");
+        if (privateIdentifiers.some(identifier => identifier === field && identifier !== "insurancePolicy") && !/^[\d -]+$/.test(entry.replace(/^[ -]+|[ -]+$/g, ""))) {
+          throw new ApiError(400, "Use digits, spaces or hyphens for government IDs.");
+        }
+        updates[field] = entry;
+      }
+      if (updates.separationDate && updates.hireDate && updates.separationDate < updates.hireDate) {
+        throw new ApiError(400, "Separation date cannot be before hire date.");
+      }
+      record.payroll = updates;
+    })));
+
+  router.post("/staff/:id/feedback", (req, res) => write(res, branch =>
+    updateStaffRecord(res, branch, id(req.params.id), "Staff feedback recorded", record => {
+      const body = requestBody(req);
+      const day = text(body.day, "Incident date", 10);
+      const date = activityDay(day, "incident");
+      if (date === null || date > Date.now()) throw new ApiError(400, "Choose today or a past date.");
+      const category = text(body.category, "Feedback category", 30);
+      if (!["Conduct concern", "Positive feedback", "General observation"].includes(category)) {
+        throw new ApiError(400, "Select a feedback category.");
+      }
+      record.feedback.push({ day, category, note: text(body.note, "Feedback", 1000),
+        actor: res.locals.session.username, recordedAt: new Date().toISOString() });
+    }), 201));
   router.get("/staff-schedule", async (_req, res) => {
     const staffId = res.locals.session.staffId;
     if (staffId == null) throw new ApiError(403, "This account is not linked to a staff member.");
@@ -561,6 +627,9 @@ export function operationsRouter(db: Store, loyverse = createLoyverseClient({
   router.delete("/staff/:id", (req, res) => write(res, async branch => {
     requireAdmin(scope(res).isAdmin);
     const member = await required(branch, "SELECT id, name FROM staff WHERE id = ?", id(req.params.id), "Team member");
+    if (await db.prepare("SELECT 1 FROM staff_payroll_records WHERE staff_id = ?").get(member.id)) {
+      throw new ApiError(409, "Staff members with payroll records or feedback cannot be removed.");
+    }
     if (await db.prepare("SELECT 1 FROM shifts WHERE staff = ? AND branch_id = ? LIMIT 1").get(member.id, branch)) {
       throw new ApiError(409, "Team members with scheduled shifts cannot be removed.");
     }

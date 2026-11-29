@@ -13,6 +13,7 @@ test("API access, browser sessions, and branch isolation", async () => {
   const database = join(directory, "operations.sqlite");
   const env = { ...process.env, DATABASE_PATH: database, PORT: "0" };
   delete env.DATABASE_URL;
+  env.STAFF_RECORDS_KEY = randomBytes(32).toString("hex");
   delete env.LOYVERSE_ACCESS_TOKEN;
   delete env.LOYVERSE_STORE_MAP;
   const frontend = "http://localhost:5173";
@@ -478,6 +479,29 @@ test("API access, browser sessions, and branch isolation", async () => {
     await call("/schedule-copy?branchId=south", 201, { ...adminWrite, payload: copy });
     const copied = await call("/staff-schedule?branchId=south", 200, { session: signedIn });
     assert.deepEqual(copied.body.map(shift => shift.day), [shiftPayload.day, closure.day]);
+    const recordPath = "/staff/1/record?branchId=south";
+    const payrollPath = "/staff/1/payroll-record?branchId=south";
+    const feedbackPath = "/staff/1/feedback?branchId=south";
+    const tin = "123-456-789";
+    await call(recordPath, 403, operatorRead);
+    await call(payrollPath, 403, { ...operatorWrite, method: "PATCH", payload: { tin } });
+    await call(feedbackPath, 403, { ...operatorWrite, payload: { day: shiftPayload.day, note: "Observation" } });
+    await call(payrollPath, 200, { ...adminEdit, payload: { tin, philhealth: "100000005678", rdo: "113" } });
+    await call(feedbackPath, 201, { ...adminWrite, payload: {
+      day: shiftPayload.day, category: "Conduct concern", note: "Follow up on the closing checklist.",
+    } });
+    const staffRecord = (await call(recordPath, 200, { session: admin })).body;
+    assert.equal(staffRecord.payroll.tin, "••••-789");
+    assert.equal(staffRecord.payroll.philhealth, "••••5678");
+    assert.equal(staffRecord.feedback[0].actor, "owner-a");
+    assert.equal(staffRecord.feedback[0].category, "Conduct concern");
+    const encryptedDb = new DatabaseSync(database, { readOnly: true });
+    try {
+      const row = encryptedDb.prepare("SELECT payload FROM staff_payroll_records WHERE staff_id = 1").get();
+      assert.ok(!row.payload.includes(tin) && !row.payload.includes("closing checklist"));
+    } finally {
+      encryptedDb.close();
+    }
     const reorderPath = "/inventory/items/" + southItem.id + "/minimum";
     await call(reorderPath + "?branchId=main", 404, {
       ...adminWrite, method: "PATCH", payload: { minimum: 2.75 },

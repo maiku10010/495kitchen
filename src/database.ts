@@ -33,7 +33,7 @@ export function openDatabase(path: string): DatabaseSync {
 
   transaction(db, () => {
     const version = db.prepare("PRAGMA user_version").get()?.user_version;
-    if (version === 7 || version === 8 || version === 9) return;
+    if (version === 7 || version === 8 || version === 9 || version === 10) return;
     if (version === 6) return migratePos(db);
     if (version === 5) {
       migrateIngredientInventory(db);
@@ -160,7 +160,7 @@ export function openDatabase(path: string): DatabaseSync {
   });
   transaction(db, () => {
     const version = db.prepare("PRAGMA user_version").get()?.user_version;
-    if (version === 9) return;
+    if (version === 10) return;
     if (version === 7) {
       db.exec(`
         ALTER TABLE accounts ADD COLUMN staff_id INTEGER REFERENCES staff(id) ON DELETE RESTRICT;
@@ -175,7 +175,11 @@ export function openDatabase(path: string): DatabaseSync {
         reason TEXT NOT NULL CHECK (length(trim(reason)) BETWEEN 1 AND 160),
         PRIMARY KEY (branch_id, day)
       ) STRICT;
-      PRAGMA user_version = 9;
+      CREATE TABLE IF NOT EXISTS staff_payroll_records (
+        staff_id INTEGER PRIMARY KEY REFERENCES staff(id) ON DELETE RESTRICT,
+        payload TEXT NOT NULL
+      ) STRICT;
+      PRAGMA user_version = 10;
     `);
   });
   return db;
