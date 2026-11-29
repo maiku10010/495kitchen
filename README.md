@@ -12,6 +12,8 @@ Prisma models handle accounts and sessions. Operational queries use bound SQL th
 
 ## Run locally
 
+Use the [hosted workspace](https://495kitchen.vercel.app) for day-to-day work. The local API and frontend are a manual backup for a Vercel outage. Keep `DATABASE_URL` pointed at the same Supabase project and use the same `STAFF_RECORDS_KEY` in the backend's ignored `.env` so existing payroll records and feedback can be read and saved. This backup still needs Supabase to be reachable.
+
 Use Node.js 22.13 or later for the API.
 
 ```powershell
@@ -19,7 +21,7 @@ npm.cmd install
 npm.cmd run dev
 ```
 
-Create the first workspace account from a separate PowerShell 7 terminal in this project:
+For a new database only, create the first workspace account from a separate PowerShell 7 terminal in this project. When using the live Supabase database, sign in with your existing account.
 
 ```powershell
 (Read-Host "Password (at least 12 characters)" -MaskInput) | npm.cmd run account:create -- owner
@@ -27,7 +29,7 @@ Create the first workspace account from a separate PowerShell 7 terminal in this
 
 Run the sibling `495kitchenui` project with `npm.cmd run dev` and open `http://localhost:5173`. The frontend development proxy forwards `/api` to `http://127.0.0.1:3001`. Use `APP_ORIGIN` to configure a different exact frontend origin and `PORT` to change the API port. The API binds to loopback. For HTTPS origins the session cookie uses the `Secure` flag.
 
-The default database is `data/operations.sqlite`. Set `DATABASE_PATH` consistently for the API and the account command when using another database. Authentication tables are added to existing operations databases while operational records are kept. Team records describe job roles and do not grant account access.
+Without `DATABASE_URL`, the API uses `data/operations.sqlite` for isolated development. Set `DATABASE_PATH` consistently for the API and the account command when using a different SQLite file. Team records describe job roles and do not grant account access.
 
 ## Branches and access
 
