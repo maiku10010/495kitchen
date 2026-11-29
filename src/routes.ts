@@ -188,13 +188,9 @@ export function operationsRouter(db: Store, loyverse = createLoyverseClient({
       (page === undefined ? "" : ` LIMIT 51 OFFSET ${(page - 1) * 50}`),
     "branch_id", range ? [range.start, range.endExclusive] : []);
   const shiftFields = `id, staff, day, start, "end", branch_id AS "branchId"`;
-<<<<<<< HEAD
-  const shifts = (branch: string) => list(branch, `SELECT ${shiftFields} FROM shifts`, "ORDER BY day, start, staff, id");
-=======
   const shifts = (branch: string, range?: DateRange) => list(branch, `SELECT ${shiftFields} FROM shifts`,
     (range ? "AND day BETWEEN ? AND ? " : "") + "ORDER BY day, start, staff, id",
     "branch_id", range ? [range.from, range.to] : []);
->>>>>>> 3906762 (schedule trackers implemented)
   const staff = ({ id, isAdmin }: Pick<BranchScope, "id" | "isAdmin">) => list(id, `SELECT id, name, role, branch_id AS "branchId",
     branch_id AS team${isAdmin ? ", CAST(salary / 100.0 AS DOUBLE PRECISION) AS salary" : ""} FROM staff`, "ORDER BY LOWER(name), id");
   const logFields = `activity.id, title, detail, time, actor, activity.branch_id AS "branchId", b.name AS "branchName"`;
@@ -222,16 +218,11 @@ export function operationsRouter(db: Store, loyverse = createLoyverseClient({
       orders: full || view === "purchasing" || view === "costing" ? await orders(branch) : [],
       movements: full ? history : history.slice(0, 50),
       moreMovements: !full && history.length > 50,
-<<<<<<< HEAD
-      shifts: full || view === "team" ? await shifts(branch) : [],
-      staff: full || view === "team" ? await staff({ id: branch, isAdmin }) : [],
-=======
       shifts: full || view === "team" || schedule ? await shifts(branch, range) : [],
       staff: full || view === "team" || schedule ? await staff({ id: branch, isAdmin }) : [],
       closures: schedule && range ? await db.prepare(`SELECT branch_id AS "branchId", day, reason FROM schedule_closures
         WHERE ${closureScope.sql} AND day BETWEEN ? AND ? ORDER BY day, branch_id`)
         .all(...closureScope.values, range.from, range.to) : undefined,
->>>>>>> 3906762 (schedule trackers implemented)
       logs: full && isAdmin ? await db.prepare(`SELECT ${logFields} FROM activity JOIN branches b ON b.id = activity.branch_id
         WHERE ${where.sql} ORDER BY time DESC, activity.id DESC LIMIT 4`).all(...where.values) : [],
     };
@@ -376,9 +367,6 @@ export function operationsRouter(db: Store, loyverse = createLoyverseClient({
     res.json(await db.prepare(`SELECT id, day, start, "end" FROM shifts
       WHERE staff = ? AND branch_id = ? ORDER BY day, start`).all(staffId, scope(res).id));
   });
-<<<<<<< HEAD
-
-=======
   router.post("/attendance/preview", (req, res) => {
     requireAdmin(scope(res).isAdmin);
     const csv = text(requestBody(req).csv, "Attendance CSV", 16000);
@@ -389,7 +377,6 @@ export function operationsRouter(db: Store, loyverse = createLoyverseClient({
       throw error;
     }
   });
->>>>>>> 3906762 (schedule trackers implemented)
   router.get("/sales", async (req, res) => {
     const period = salesPeriod(req.query.from, req.query.to);
     res.json(await loyverse.sales(scope(res).branches, period));
@@ -481,6 +468,14 @@ export function operationsRouter(db: Store, loyverse = createLoyverseClient({
     await db.prepare("UPDATE items SET name = ?, category = ?, unit = ?, minimum = ?, cost = ? WHERE id = ? AND branch_id = ?")
       .run(name, category, unit, minimum, cost, item.id, branch);
     return ["Ingredient updated", name];
+  }));
+
+  router.patch("/inventory/items/:id/minimum", (req, res) => write(res, async branch => {
+    const item = await ingredient(branch, id(req.params.id));
+    const minimum = decimal(requestBody(req).minimum, "Reorder level");
+    await db.prepare("UPDATE items SET minimum = ? WHERE id = ? AND branch_id = ?")
+      .run(minimum, item.id, branch);
+    return ["Reorder level updated", String(item.name)];
   }));
 
   router.delete("/inventory/items/:id", (req, res) => write(res, async branch => {

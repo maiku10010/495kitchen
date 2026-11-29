@@ -33,11 +33,7 @@ export function openDatabase(path: string): DatabaseSync {
 
   transaction(db, () => {
     const version = db.prepare("PRAGMA user_version").get()?.user_version;
-<<<<<<< HEAD
-    if (version === 7 || version === 8) return;
-=======
     if (version === 7 || version === 8 || version === 9) return;
->>>>>>> 3906762 (schedule trackers implemented)
     if (version === 6) return migratePos(db);
     if (version === 5) {
       migrateIngredientInventory(db);
@@ -163,14 +159,6 @@ export function openDatabase(path: string): DatabaseSync {
     migratePos(db);
   });
   transaction(db, () => {
-<<<<<<< HEAD
-    if (db.prepare("PRAGMA user_version").get()?.user_version === 8) return;
-    db.exec(`
-      ALTER TABLE accounts ADD COLUMN staff_id INTEGER REFERENCES staff(id) ON DELETE RESTRICT;
-      ALTER TABLE accounts ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0 CHECK (must_change_password IN (0, 1));
-      CREATE UNIQUE INDEX accounts_staff_id ON accounts(staff_id);
-      PRAGMA user_version = 8;
-=======
     const version = db.prepare("PRAGMA user_version").get()?.user_version;
     if (version === 9) return;
     if (version === 7) {
@@ -188,7 +176,6 @@ export function openDatabase(path: string): DatabaseSync {
         PRIMARY KEY (branch_id, day)
       ) STRICT;
       PRAGMA user_version = 9;
->>>>>>> 3906762 (schedule trackers implemented)
     `);
   });
   return db;
