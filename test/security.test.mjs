@@ -478,6 +478,18 @@ test("API access, browser sessions, and branch isolation", async () => {
     await call("/schedule-copy?branchId=south", 201, { ...adminWrite, payload: copy });
     const copied = await call("/staff-schedule?branchId=south", 200, { session: signedIn });
     assert.deepEqual(copied.body.map(shift => shift.day), [shiftPayload.day, closure.day]);
+    const reorderPath = "/inventory/items/" + southItem.id + "/minimum";
+    await call(reorderPath + "?branchId=main", 404, {
+      ...adminWrite, method: "PATCH", payload: { minimum: 2.75 },
+    });
+    await call(reorderPath + "?branchId=south", 400, {
+      ...adminWrite, method: "PATCH", payload: { minimum: 2.751 },
+    });
+    const { body: reordered } = await call(reorderPath + "?branchId=south", 200, {
+      ...adminWrite, method: "PATCH", payload: { minimum: 2.75 },
+    });
+    assert.equal(reordered.workspace.items.find(item => item.id === southItem.id).minimum, 2.75);
+    assert.equal(reordered.workspace.items.find(item => item.id === southItem.id).name, southItem.name);
   } finally {
     await stop();
     await rm(directory, { recursive: true, force: true });
